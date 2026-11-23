@@ -92,7 +92,7 @@ class JournalReadWorstCaseSpec extends AnyWordSpec with Matchers {
           result shouldEqual ((List.empty[SeqNr], SeqNr.unsafe(journalSize).some))
         }
 
-        "purge on a large journal yields an empty read and no pointer" in {
+        "purge on a large journal yields an empty read, and the pointer keeps the purged head" in {
           val result = run(headCache = headCache) { journal =>
             for {
               _ <- appendAll(journal)
@@ -101,7 +101,8 @@ class JournalReadWorstCaseSpec extends AnyWordSpec with Matchers {
               pointer <- journal.pointer
             } yield (seqNrs, pointer)
           }
-          result shouldEqual ((List.empty[SeqNr], none[SeqNr]))
+          // the purged id is never reborn at seq 1 (CORE-249)
+          result shouldEqual ((List.empty[SeqNr], SeqNr.unsafe(journalSize).some))
         }
       }
     }

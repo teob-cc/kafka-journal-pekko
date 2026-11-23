@@ -203,14 +203,29 @@ object Journals {
             .fold {
               (HeadInfo.empty, StreamActionRecords.empty[F].pure[F]).pure[F]
             } { offset =>
+              def streamOf(offsetReplicated: Option[Offset]) =
+                StreamActionRecords(key, from, marker, offsetReplicated, consumeActionRecords)
               def stream = eventual
                 .offset(key.topic, marker.partition)
-                .map { offset =>
-                  StreamActionRecords(key, from, marker, offset, consumeActionRecords)
-                }
+                .map(streamOf)
               headCache
                 .get(key, marker.partition, offset)
                 .flatMap {
+                  /*
+                   * The head cache learns the replicated offset by polling, so it may still hold
+                   * records the stream skips as replicated. A purged head whose first append is
+                   * already replicated would then read neither the replicated journal nor Kafka.
+                   * Replication keeps offset order: that append's purge is replicated too, and the
+                   * replicated journal holds only the next incarnation. One replicated offset is
+                   * read for both the decision and the stream, so they cannot disagree.
+                   */
+                  case Some(a: HeadInfo.Append) if a.purged =>
+                    eventual
+                      .offset(key.topic, marker.partition)
+                      .map { offsetReplicated =>
+                        val head = if (offsetReplicated.exists { _ >= a.offset }) a.copy(purged = false) else a
+                        (head, streamOf(offsetReplicated).pure[F])
+                      }
                   case Some(headInfo) =>
                     (headInfo, stream).pure[F]
                   case None =>
@@ -440,13 +455,12 @@ object Journals {
             } yield pointer
           }
 
-          // TODO not delete already deleted, do not accept deleteTo=2 when already deleteTo=3
           def delete(to: DeleteTo): F[Option[PartitionOffset]] = {
-            pointer.flatMap { seqNr =>
-              seqNr.traverse { seqNr =>
-                produce.delete(key, seqNr.toDeleteTo min to)
-              }
-            }
+            // We allow deletes on non-existent journals or past the journal's head.
+            // All invalid deletes will be ignored or clamped in downstream consumers.
+            produce
+              .delete(key, to)
+              .map { _.some }
           }
 
           def purge: F[Option[PartitionOffset]] = {
