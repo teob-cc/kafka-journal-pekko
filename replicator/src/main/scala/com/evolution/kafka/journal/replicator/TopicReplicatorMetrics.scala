@@ -55,6 +55,11 @@ trait TopicReplicatorMetrics[F[_]] {
    * writer's own check was wrong or bypassed.
    */
   def tieringDeleteRefused(refused: TieringDelete.Refused): F[Unit]
+
+  /**
+   * Sets number of currently active flows: per-partition `PartitionFlow`s and per-key `KeyFlow`s
+   */
+  def flows(partitions: Int, keys: Int): F[Unit]
 }
 
 object TopicReplicatorMetrics {
@@ -87,6 +92,8 @@ object TopicReplicatorMetrics {
       def gap(partition: Partition, records: Long): F[Unit] = unit
 
       def tieringDeleteRefused(refused: TieringDelete.Refused): F[Unit] = unit
+
+      def flows(partitions: Int, keys: Int): F[Unit] = unit
     }
   }
 
@@ -196,6 +203,12 @@ object TopicReplicatorMetrics {
       labels = LabelNames("topic"),
     )
 
+    val flowsGauge = registry.gauge(
+      name = s"${ prefix }_flows",
+      help = "Number of active flows, kind: partitions or keys",
+      labels = LabelNames("topic", "kind"),
+    )
+
     for {
       replicationLatencyObserver <- replicationLatencyObserver
       deliverySummary <- deliverySummary
@@ -208,6 +221,7 @@ object TopicReplicatorMetrics {
       expirationDurationGauge <- expirationDurationGauge
       gapCounter <- gapCounter
       tieringDeletesRefusedCounter <- tieringDeletesRefusedCounter
+      flowsGauge <- flowsGauge
     } yield { (topic: Topic) =>
       {
 
@@ -259,6 +273,13 @@ object TopicReplicatorMetrics {
 
           def tieringDeleteRefused(refused: TieringDelete.Refused): F[Unit] = {
             tieringDeletesRefusedCounter.labels(topic).inc()
+          }
+
+          def flows(partitions: Int, keys: Int): F[Unit] = {
+            for {
+              _ <- flowsGauge.labels(topic, "partitions").set(partitions.toDouble)
+              _ <- flowsGauge.labels(topic, "keys").set(keys.toDouble)
+            } yield {}
           }
         }
       }

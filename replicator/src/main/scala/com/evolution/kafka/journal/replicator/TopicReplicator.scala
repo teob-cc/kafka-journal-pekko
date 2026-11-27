@@ -99,179 +99,228 @@ private[journal] object TopicReplicator {
       def apply(timestamp: Instant, records: Nel[ConsRecord]): F[Int]
     }
 
-    val topicFlowOf: TopicFlowOf[F] = { (topic: Topic) =>
-      {
-        for {
-          journal <- journal.journal(topic)
-          cache <- cacheOf[Partition, PartitionFlow](topic)
-        } yield {
+    val topicFlowOfAndStats: F[(TopicFlowOf[F], F[Unit])] =
+      for {
+        partitionsCount <- Ref[F].of(0)
+        keysCount <- Ref[F].of(0)
+      } yield {
 
-          def remove(partitions: Nes[Partition]) = {
-            partitions.parFoldMap1 { partition => cache.remove(partition) }
-          }
+        /**
+         * Counts the value while the resource is allocated, e.g. while a flow is in its cache
+         */
+        def counted(counter: Ref[F, Int]): Resource[F, Unit] =
+          Resource.make(counter.update(_ + 1))(_ => counter.update(_ - 1))
 
-          new TopicFlow[F] {
+        val topicFlowOf = new TopicFlowOf[F] {
 
-            def assign(partitions: Nes[Partition], logStart: Map[Partition, Offset]): F[Unit] = {
+          def apply(topic: Topic): Resource[F, TopicFlow[F]] = {
+            for {
+              journal <- journal.journal(topic)
+              cache <- cacheOf[Partition, PartitionFlow](topic)
+            } yield {
 
-              /*
-               * Records between the replicated offset and the start of the log left it before
-               * they were replicated: a stall longer than the topic's retention. The consumer
-               * resets to the earliest offset and goes on, so the gap is counted and reported here.
-               */
-              def gap(partition: Partition, logStart: Offset) = {
-                for {
-                  offset <- journal(partition).use { _.offsets.get }
-                  next = offset.fold { Offset.min.some } { _.inc[Try].toOption }
-                  records = next.fold(0L) { next => logStart.value - next.value }
-                  _ <- {
-                    if (records > 0) {
-                      val replicated = offset.fold("none") { _.show }
-                      for {
-                        _ <- metrics.gap(partition, records)
-                        _ <- log.error(
-                          s"partition $partition: $records records left the log before they were replicated, " +
-                            s"replicated offset: $replicated, log start offset: $logStart",
-                        )
-                      } yield {}
-                    } else {
-                      ().pure[F]
-                    }
-                  }
-                } yield {}
-              }
+              def remove(partitions: Nes[Partition]): F[Unit] =
+                partitions.parFoldMap1 { partition => cache.remove(partition) }
 
-              for {
-                _ <- log.info(s"assign ${ partitions.mkString_(",") }")
-                _ <- partitions.toList.traverse_ { partition =>
-                  logStart.get(partition).traverse_ { logStart => gap(partition, logStart) }
-                }
-              } yield {}
-            }
+              new TopicFlow[F] {
 
-            def apply(records: Nem[Partition, Nel[ConsRecord]]): F[Map[Partition, Offset]] = {
-              for {
-                duration <- MeasureDuration[F].start
-                timestamp <- Clock[F].instant
-                _ <- records.parFoldMap1 {
-                  case (partition, records) =>
+                def assign(partitions: Nes[Partition], logStart: Map[Partition, Offset]): F[Unit] = {
+
+                  /*
+                   * Records between the replicated offset and the start of the log left it before
+                   * they were replicated: a stall longer than the topic's retention. The consumer
+                   * resets to the earliest offset and goes on, so the gap is counted and reported here.
+                   */
+                  def gap(partition: Partition, logStart: Offset) = {
                     for {
-                      partitionFlow <- cache.getOrUpdate(partition) {
-                        for {
-                          journal <- journal(partition)
-                          offsets = journal.offsets
-                          offsetRef <- Resource.eval {
-                            for {
-                              offset <- offsets.get
-                              ref <- Ref.of(offset)
-                            } yield ref
-                          }
-                          cache <- cacheOf[String, KeyFlow](topic)
-                        } yield { (timestamp: Instant, records: Nel[ConsRecord]) =>
-                          {
-                            for {
-                              offset <- offsetRef.get
-                              _ <- offset
-                                .fold {
-                                  records.some
-                                } { offset =>
-                                  records.filter { _.offset > offset }.toNel
-                                }
-                                .foldMapM { records =>
-                                  records
-                                    .groupBy { _.key.map { _.value } }
-                                    .parFoldMap1 {
-                                      case (key, records) =>
-                                        key.foldMapM { key =>
-                                          for {
-                                            keyFlow <- cache.getOrUpdate(key) {
-                                              journal
-                                                .journal(key)
-                                                .map { journal =>
-                                                  val replicateRecords = ReplicateRecords(
-                                                    consRecordToActionRecord,
-                                                    journal,
-                                                    metrics,
-                                                    kafkaRead,
-                                                    eventualWrite,
-                                                    log,
-                                                  )
-                                                  (timestamp: Instant, records: Nel[ConsRecord]) => {
-                                                    replicateRecords(records, timestamp)
-                                                  }
-                                                }
-                                            }
-                                            result <- keyFlow(timestamp, records)
-                                          } yield result
-                                        }
-                                          // TODO remove `attempt` after CE merges https://github.com/typelevel/cats-effect/pull/4451
-                                          .attempt
-                                    }
-                                    // TODO remove `flatMap` after CE merges https://github.com/typelevel/cats-effect/pull/4451
-                                    .flatMap { Concurrent[F].fromEither }
-                                }
-                              result <- {
-                                val offset1 = records.maximumBy { _.offset }.offset
-
-                                def setAndNotify = offsetRef.set(offset1.some) >>
-                                  replicatedOffsetNotifier.onReplicatedOffset(TopicPartition(topic, partition), offset1)
-
-                                offset.fold {
-                                  for {
-                                    a <- offsets.create(offset1, timestamp)
-                                    _ <- setAndNotify
-                                  } yield a
-                                } { offset =>
-                                  if (offset1 > offset) {
-                                    for {
-                                      a <- offsets.update(offset1, timestamp)
-                                      _ <- setAndNotify
-                                    } yield a
-                                  } else {
-                                    ().pure[F]
-                                  }
-                                }
-                              }
-                            } yield result
-                          }
+                      offset <- journal(partition).use { _.offsets.get }
+                      next = offset.fold { Offset.min.some } { _.inc[Try].toOption }
+                      records = next.fold(0L) { next => logStart.value - next.value }
+                      _ <- {
+                        if (records > 0) {
+                          val replicated = offset.fold("none") { _.show }
+                          for {
+                            _ <- metrics.gap(partition, records)
+                            _ <- log.error(
+                              s"partition $partition: $records records left the log before they were replicated, " +
+                                s"replicated offset: $replicated, log start offset: $logStart",
+                            )
+                          } yield {}
+                        } else {
+                          ().pure[F]
                         }
                       }
-                      result <- partitionFlow(timestamp, records)
-                    } yield result
-                }
-                duration <- duration
-                _ <- metrics.round(duration, records.foldLeft(0) { _ + _.size })
-              } yield {
-                records.map { records =>
-                  records.foldLeft { Offset.min } { (offset, record) =>
-                    record
-                      .offset
-                      .inc[Try]
-                      .fold(_ => offset, _ max offset)
+                    } yield {}
                   }
-                }.toSortedMap
+
+                  for {
+                    _ <- log.info(s"assign ${ partitions.mkString_(",") }")
+                    _ <- partitions.toList.traverse_ { partition =>
+                      logStart.get(partition).traverse_ { logStart => gap(partition, logStart) }
+                    }
+                  } yield {}
+                }
+
+                def apply(records: Nem[Partition, Nel[ConsRecord]]): F[Map[Partition, Offset]] = {
+                  for {
+                    duration <- MeasureDuration[F].start
+                    timestamp <- Clock[F].instant
+                    _ <- records.parFoldMap1 {
+                      case (partition, records) =>
+                        for {
+                          partitionFlow <- cache.getOrUpdate(partition) {
+                            for {
+                              _ <- counted(partitionsCount)
+                              journal <- journal(partition)
+                              offsets = journal.offsets
+                              offsetRef <- Resource.eval {
+                                for {
+                                  offset <- offsets.get
+                                  ref <- Ref.of(offset)
+                                } yield ref
+                              }
+                              cache <- cacheOf[String, KeyFlow](topic)
+                            } yield new PartitionFlow {
+                              def apply(timestamp: Instant, records: Nel[ConsRecord]): F[Unit] = {
+                                for {
+                                  offset <- offsetRef.get
+                                  _ <- offset
+                                    .fold {
+                                      records.some
+                                    } { offset =>
+                                      records.filter { _.offset > offset }.toNel
+                                    }
+                                    .foldMapM { records =>
+                                      records
+                                        .groupBy { _.key.map { _.value } }
+                                        .parFoldMap1 {
+                                          case (key, records) =>
+                                            key.foldMapM { key =>
+                                              for {
+                                                keyFlow <- cache.getOrUpdate(key) {
+                                                  counted(keysCount) *>
+                                                    journal
+                                                      .journal(key)
+                                                      .map { journal =>
+                                                        val replicateRecords = ReplicateRecords(
+                                                          consRecordToActionRecord,
+                                                          journal,
+                                                          metrics,
+                                                          kafkaRead,
+                                                          eventualWrite,
+                                                          log,
+                                                        )
+                                                        new KeyFlow {
+                                                          def apply(
+                                                            timestamp: Instant,
+                                                            records: Nel[ConsRecord],
+                                                          ): F[Int] = {
+                                                            replicateRecords(records, timestamp)
+                                                          }
+                                                        }
+                                                      }
+                                                }
+                                                result <- keyFlow(timestamp, records)
+                                              } yield result
+                                            }
+                                              // TODO remove `attempt` after CE merges https://github.com/typelevel/cats-effect/pull/4451
+                                              .attempt
+                                        }
+                                        // TODO remove `flatMap` after CE merges https://github.com/typelevel/cats-effect/pull/4451
+                                        .flatMap { Concurrent[F].fromEither }
+                                    }
+                                  result <- {
+                                    val offset1 = records.maximumBy { _.offset }.offset
+
+                                    def setAndNotify: F[Unit] = offsetRef.set(offset1.some) >>
+                                      replicatedOffsetNotifier.onReplicatedOffset(
+                                        TopicPartition(topic, partition),
+                                        offset1,
+                                      )
+
+                                    offset.fold {
+                                      for {
+                                        a <- offsets.create(offset1, timestamp)
+                                        _ <- setAndNotify
+                                      } yield a
+                                    } { offset =>
+                                      if (offset1 > offset) {
+                                        for {
+                                          a <- offsets.update(offset1, timestamp)
+                                          _ <- setAndNotify
+                                        } yield a
+                                      } else {
+                                        ().pure[F]
+                                      }
+                                    }
+                                  }
+                                } yield result
+                              }
+                            }
+                          }
+                          result <- partitionFlow(timestamp, records)
+                        } yield result
+                    }
+                    duration <- duration
+                    _ <- metrics.round(duration, records.foldLeft(0) { _ + _.size })
+                  } yield {
+                    records.map { records =>
+                      records.foldLeft {
+                        Offset.min
+                      } { (offset, record) =>
+                        record
+                          .offset
+                          .inc[Try]
+                          .fold(_ => offset, _ max offset)
+                      }
+                    }.toSortedMap
+                  }
+                }
+
+                def revoke(partitions: Nes[Partition]): F[Unit] = {
+                  for {
+                    _ <- log.info(s"revoke ${ partitions.mkString_(",") }")
+                    a <- remove(partitions)
+                  } yield a
+                }
+
+                def lose(partitions: Nes[Partition]): F[Unit] = {
+                  for {
+                    _ <- log.info(s"lose ${ partitions.mkString_(",") }")
+                    a <- remove(partitions)
+                  } yield a
+                }
               }
-            }
-
-            def revoke(partitions: Nes[Partition]): F[Unit] = {
-              for {
-                _ <- log.info(s"revoke ${ partitions.mkString_(",") }")
-                a <- remove(partitions)
-              } yield a
-            }
-
-            def lose(partitions: Nes[Partition]): F[Unit] = {
-              for {
-                _ <- log.info(s"lose ${ partitions.mkString_(",") }")
-                a <- remove(partitions)
-              } yield a
             }
           }
         }
-      }
-    }
 
-    ConsumeTopic(topic, consumer, topicFlowOf, log)
+        val stats =
+          for {
+            _ <- Sleep[F].sleep(1.minute)
+            pc <- partitionsCount.get
+            kc <- keysCount.get
+            _ <- metrics.flows(partitions = pc, keys = kc)
+          } yield ()
+
+        (topicFlowOf, stats)
+      }
+
+    topicFlowOfAndStats.flatMap {
+      case (topicFlowOf, stats) =>
+        // runs after `ConsumeTopic` released all flows and the `stats` got cancelled, swallowed the errors
+        val resetStats = metrics
+          .flows(partitions = 0, keys = 0)
+          .handleErrorWith { e => log.error(s"stats reset failed: $e", e) }
+          .handleError { _ => () }
+
+        stats
+          .handleErrorWith { e => log.error(s"stats failed: $e", e) }
+          .foreverM[Unit]
+          .background
+          .surround { ConsumeTopic(topic, consumer, topicFlowOf, log) }
+          .guarantee(resetStats)
+    }
   }
 
   object ConsumerOf {

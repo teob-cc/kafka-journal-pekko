@@ -259,6 +259,8 @@ class ReplicatorIntSpec extends AsyncWordSpec with BeforeAndAfterAll with Matche
           def gap(partition: Partition, records: Long): IO[Unit] = gaps.update { (partition, records) :: _ }
 
           def tieringDeleteRefused(refused: TieringDelete.Refused): IO[Unit] = IO.unit
+
+          def flows(partitions: Int, keys: Int): IO[Unit] = IO.unit
         }
         val metrics = new Replicator.Metrics[IO] {
           def journal: Option[ReplicatedJournal.Metrics[IO]] = none
