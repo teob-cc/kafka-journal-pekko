@@ -93,8 +93,9 @@ abstract class JournalIntSpec[A] extends AsyncWordSpec with JournalSuite {
             _ = pointer shouldEqual None
             events <- journal.read
             _ = events shouldEqual List.empty
+            // a delete on a journal with no head produces nothing (fork: the client clamps)
             pointer <- journal.delete(DeleteTo.max)
-            _ = pointer.isDefined shouldEqual true
+            _ = pointer shouldEqual None
             anEvent = event(seqNr)
             offset <- journal.append(Nel.of(anEvent), recordMetadata, headers)
             record = EventRecord(anEvent, timestamp, offset, origin.some, version.some, recordMetadata, headers)

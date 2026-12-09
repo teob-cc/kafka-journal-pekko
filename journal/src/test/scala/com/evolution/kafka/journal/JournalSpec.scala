@@ -117,7 +117,9 @@ class JournalSpec extends AnyWordSpec with Matchers {
           case (journal, offset) =>
             for {
               a <- journal.delete(DeleteTo.min)
-              _ = a shouldEqual offset.some
+              // fork: the client reads the head first, which writes a marker, and a journal with
+              // no head gets no delete
+              _ = a shouldEqual (if (seqNrs.isEmpty) none[Offset] else offset.inc[Try].get.some)
               a <- journal.read(SeqRange.all)
               _ = a shouldEqual seqNrs.dropWhile(_ <= SeqNr.min)
               a <- journal.pointer

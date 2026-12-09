@@ -456,11 +456,17 @@ object Journals {
           }
 
           def delete(to: DeleteTo): F[Option[PartitionOffset]] = {
-            // We allow deletes on non-existent journals or past the journal's head.
-            // All invalid deletes will be ignored or clamped in downstream consumers.
-            produce
-              .delete(key, to)
-              .map { _.some }
+            /*
+             * Fork: the delete is clamped to the head before it is produced, and a journal with no
+             * head gets none. Upstream #1066 dropped this read and leaves the clamping to the
+             * consumers, but a delete past the head would then name events that never existed, and
+             * the short-replay refusal (`replayFrom`) would refuse a replay for them.
+             */
+            pointer.flatMap { seqNr =>
+              seqNr.traverse { seqNr =>
+                produce.delete(key, seqNr.toDeleteTo min to)
+              }
+            }
           }
 
           def purge: F[Option[PartitionOffset]] = {
