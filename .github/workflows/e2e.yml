@@ -3,9 +3,10 @@ name: E2E (clone platform)
 # Clone-e2e lane (infra provisioning plan §9 / repo CLAUDE.md next-steps):
 # full IntegrationSuite in external-services mode against the same
 # Apache Kafka 4.3.2 (KRaft, single node) + Scylla 2025.1 images as local dev and the platform environments.
-# Runs on teob-cc's own runners for public repositories ([self-hosted, test-public]: the runner group
-# "public", no cluster secrets, internet-only egress; infra-skills tools/k3s/public-runners.sh). Never on
-# GitHub-hosted runners. A pull request from a fork waits for a maintainer's approval before it runs.
+# Runs on teob-cc's own runners for public repositories ([self-hosted, teob-cc-public]: the runner group
+# "public", a pool on the prod cluster since the test cluster went (INFRA-268); no cluster secrets,
+# internet-only egress). Never on GitHub-hosted runners. A pull request from a fork waits for a
+# maintainer's approval before it runs.
 
 on:
   workflow_dispatch:
@@ -24,7 +25,7 @@ concurrency:
 
 jobs:
   e2e:
-    runs-on: [self-hosted, test-public]
+    runs-on: [self-hosted, teob-cc-public]
 
     timeout-minutes: 90
 

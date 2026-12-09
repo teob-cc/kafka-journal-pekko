@@ -4,7 +4,7 @@ Agent takeover context for this repository. Read this first; it links everything
 
 ## What this repository is
 
-The **teob-cc fork of [evolution-gaming/kafka-journal](https://github.com/evolution-gaming/kafka-journal)** — a Kafka-first event journal with Cassandra as the eventual long-term store, exposing an Apache Pekko persistence plugin. We insourced it, migrated it to **Scala 3**, and publish it under **`cc.teob`** coordinates to Maven Central (and, for the platform, to its Nexus at `nexus-api.<base_domain>`). It is the intended scalable journal backend for the TEOB event-sourcing framework (`~/work/teob`).
+The **teob-cc fork of [evolution-gaming/kafka-journal](https://github.com/evolution-gaming/kafka-journal)** — a Kafka-first event journal with Cassandra as the eventual long-term store, exposing an Apache Pekko persistence plugin. We insourced it, migrated it to **Scala 3**, and publish it under **`cc.teob`** coordinates to Maven Central (and, through the lambda-house mirror's `mirror` branch, to the lambda-house Nexus teob builds from). It is the intended scalable journal backend for the TEOB event-sourcing framework (`~/work/teob`).
 
 Key facts:
 
@@ -25,7 +25,7 @@ Publishing — **releases only, on purpose**:
 - A master push (and every PR) runs `e2e.yml` (the full IntegrationSuite against Kafka + Scylla). Nothing is published from it: the snapshot publish was dropped in #1 (Central rejects SNAPSHOTs for cc.teob and nothing consumed them).
 - `release.yml` is dispatched by hand with a `version`. It refuses a commit whose e2e did not pass and a version already tagged, then releases to Maven Central, publishes to the platform Nexus, hands the commit to the lambda-house mirror and tags `v<version>`. `dry_run` builds, signs and stages only.
 - teob and every other service depend on releases only, never on snapshots.
-- The repository is public; every workflow runs on `[self-hosted, test-public]`, teob-cc's runner pool for public repositories (runner group `public`: no cluster secrets, internet-only egress, fork PRs wait for approval; infra-skills `tools/k3s/public-runners.sh`). Never on GitHub-hosted runners.
+- The repository is public; every workflow runs on `[self-hosted, teob-cc-public]`, teob-cc's runner pool for public repositories (runner group `public`, on the prod cluster since the test cluster went, INFRA-268: no cluster secrets, internet-only egress, fork PRs wait for approval). Never on GitHub-hosted runners.
 
 ## Documents in this repo
 
