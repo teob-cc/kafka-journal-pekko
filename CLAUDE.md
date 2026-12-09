@@ -31,6 +31,7 @@ Publishing — **releases only, on purpose**:
 
 - `docs/SCALA3_MIGRATION.md` — how the Scala 3 migration was done, patterns used.
 - `docs/V9_CATCHUP.md` — the v6.2.0→v9.1.1 catch-up: what was ported, vendored-library refresh table (skafka 20.2.1 = kafka-clients 4.x).
+- `docs/V11_CATCHUP.md` — the v9.1.1→v11.4.1 catch-up (CORE-902): pull requests ported one commit each by cherry-pick, the adaptations to our purge tombstone, dependency pins (lz4-java, jackson), and what was not taken and why.
 - `docs/DRIVER4_CATCHUP.md` — the driver-4 migration record (done 2026-07-19): everything now rides java-driver-core 4.19.0 via vendored `scassandra4`; the DataStax 3.11.5 driver and driver-3 scassandra are gone. Includes the re-sync SHA and follow-ups.
 - `docs/Notes for Next Developer.md` — **upstream's** architecture notes (actions model, reading flow); starts with a warning that it may be outdated, but the actions/marker model description is still the best intro to how the journal actually works.
 
@@ -46,7 +47,7 @@ Two plans in `~/work/teob/.claude/plans/` drive all work here:
 
 1. **`ResetPointersApp`** admin tool: after a topic recreation or a broker swap (e.g. INFRA-205's Redpanda → Kafka move), `pointer2`/`metajournal` in Scylla reference stale offsets; upstream documents nothing. Needed for the single-node recovery runbook.
 2. **Watch upstream #532** (Cassandra snapshot store) — when it ships, evaluate replacing pekko-persistence-cassandra for TEOB snapshots.
-3. **Rebase cadence:** track upstream master; small frequent rebases beat big ones (this last one was cheap because upstream had only moved 3 build commits past v9.1.1).
+3. **Catch-up cadence:** track upstream master; small, frequent catch-ups beat big ones. The v11.4.1 one (`docs/V11_CATCHUP.md`) took 128 upstream commits at once; its leftovers are CORE-905 (fork detection, after fencing) and CORE-907 (sharded head cache, vendored library refresh).
 
 Done 2026-07-20: the CI lanes from provisioning plan §9 are live — `e2e.yml` (clone-e2e: PR + master push + dispatch, compose stack in external-services mode, Harbor Docker-Hub proxy images) and `upstream-canary.yml` (weekly Monday 03:00 UTC + dispatch, testcontainers path on upstream pins via `KJ_KAFKA_IMAGE`/`KJ_CASSANDRA_IMAGE`). Both validated green: 149/149, ~10–13 min per run.
 
