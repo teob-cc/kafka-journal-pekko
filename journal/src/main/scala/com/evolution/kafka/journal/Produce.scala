@@ -62,18 +62,58 @@ private[journal] object Produce {
     apply(produceAction, origin)
   }
 
+  /**
+   * Appends, deletes and purges go through the writer `fenceOf` names for their key: the shared
+   * producer, a fence (in its transactions), or nobody ([[FenceError.Refused]]). Markers always go
+   * through the shared producer (CORE-875).
+   */
+  def fenced[F[_]: MonadThrowable: Clock](
+    producer: Journals.Producer[F],
+    origin: Option[Origin],
+    fenceOf: FenceOf[F],
+  )(implicit
+    actionToProducerRecord: ActionToProducerRecord[F],
+  ): Produce[F] = {
+    val shared = ProduceAction(producer)
+    val writes: ProduceAction[F] = { (action: Action) =>
+      fenceOf(action.key).flatMap {
+        case FenceOf.Writer.Unfenced() => shared(action)
+        case FenceOf.Writer.Fenced(fence) => ProduceAction(fence.producer).apply(action)
+        case FenceOf.Writer.Refused(reason) => FenceError.Refused(action.key, reason).raiseError[F, PartitionOffset]
+      }
+    }
+    apply(writes, shared, origin, Version.current)
+  }
+
   def apply[F[_]: MonadThrowable: Clock](
     produceAction: ProduceAction[F],
     origin: Option[Origin],
     version: Version = Version.current,
+  ): Produce[F] = apply(produceAction, produceAction, origin, version)
+
+  /**
+   * @param marks
+   *   produces the markers; `writes` produces everything else
+   */
+  def apply[F[_]: MonadThrowable: Clock](
+    writes: ProduceAction[F],
+    marks: ProduceAction[F],
+    origin: Option[Origin],
+    version: Version,
   ): Produce[F] = {
 
-    def send(action: Action) = {
-      produceAction(action).adaptError {
+    // a fence's error stays as it is, so that a caller can tell a fenced write from a failed one
+    def adapt(action: Action, produced: F[PartitionOffset]) = {
+      produced.adaptError {
+        case e: FenceError => e
         case e =>
           JournalError(s"failed to produce $action", e)
       }
     }
+
+    def send(action: Action) = adapt(action, writes(action))
+
+    def sendMark(action: Action) = adapt(action, marks(action))
 
     class Main
     new Main with Produce[F] {
@@ -130,7 +170,7 @@ private[journal] object Produce {
           timestamp <- Clock[F].instant
           id = randomId.value
           action = Action.Mark(key, timestamp, id, origin, version.some)
-          result <- send(action)
+          result <- sendMark(action)
         } yield result
       }
     }

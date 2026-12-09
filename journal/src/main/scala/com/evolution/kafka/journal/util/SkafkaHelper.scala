@@ -10,6 +10,17 @@ import scodec.bits.ByteVector
 // TODO move to skafka & scassandra
 object SkafkaHelper {
 
+  implicit class ConsumerConfigOps(val self: skafka.consumer.ConsumerConfig) extends AnyVal {
+
+    /**
+     * Reads committed records only: records of a transaction that a fenced writer never committed
+     * are skipped, as are the transactions' commit markers, which leave holes in the offsets
+     * (CORE-875). Without transactions on a topic it reads exactly what `read_uncommitted` does.
+     */
+    def readCommitted: skafka.consumer.ConsumerConfig =
+      self.copy(isolationLevel = skafka.consumer.IsolationLevel.ReadCommitted)
+  }
+
   implicit def skafkaFromBytes[F[_]: Applicative]: skafka.FromBytes[F, ByteVector] = { (a: Bytes, _: Topic) =>
     ByteVector.view(a).pure[F]
   }

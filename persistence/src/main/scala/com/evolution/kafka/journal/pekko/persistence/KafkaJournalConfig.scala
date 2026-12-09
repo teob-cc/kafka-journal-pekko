@@ -1,8 +1,8 @@
 package com.evolution.kafka.journal.pekko.persistence
 
 import com.evolution.kafka.journal.Journal.{CallTimeThresholds, ConsumerPoolConfig, DataIntegrityConfig}
-import com.evolution.kafka.journal.JournalConfig
 import com.evolution.kafka.journal.eventual.cassandra.EventualCassandraConfig
+import com.evolution.kafka.journal.{FencesConfig, JournalConfig}
 import pureconfig.generic.semiauto.{deriveEnumerationReader, deriveReader}
 import pureconfig.{ConfigCursor, ConfigReader, ConfigSource}
 
@@ -43,6 +43,9 @@ import scala.concurrent.duration.*
  *   Kafka consumer pool configuration.
  * @param dataIntegrity
  *   Data integrity configuration.
+ * @param fencing
+ *   The fences' settings: the commit window, the transaction timeout and the buffer of each fence's
+ *   producer (CORE-875). Fences exist only where the plugin's `fenceOf` asks for them.
  *
  * @see
  *   [[KafkaJournal]] for more details.
@@ -57,11 +60,14 @@ final case class KafkaJournalConfig(
   jsonCodec: KafkaJournalConfig.JsonCodec = KafkaJournalConfig.JsonCodec.Default,
   consumerPool: ConsumerPoolConfig = ConsumerPoolConfig.Default,
   dataIntegrity: DataIntegrityConfig = DataIntegrityConfig.Default,
+  fencing: FencesConfig = FencesConfig.default,
 )
 
 object KafkaJournalConfig {
 
   val default: KafkaJournalConfig = KafkaJournalConfig()
+
+  implicit val configReaderFencesConfig: ConfigReader[FencesConfig] = deriveReader[FencesConfig]
 
   implicit val configReaderKafkaJournalConfig: ConfigReader[KafkaJournalConfig] = {
 

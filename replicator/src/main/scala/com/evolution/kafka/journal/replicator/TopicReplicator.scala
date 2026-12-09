@@ -340,12 +340,16 @@ private[journal] object TopicReplicator {
         hostName.fold(clientId) { hostName => s"$clientId-$hostName" }
       }
 
-      val config1 = config.copy(
-        common = common.copy(clientId = clientId.some),
-        groupId = groupId.some,
-        autoOffsetReset = AutoOffsetReset.Earliest,
-        autoCommit = false,
-      )
+      // committed records only: a fenced writer's aborted transactions never reach the eventual
+      // journal (CORE-875)
+      val config1 = config
+        .copy(
+          common = common.copy(clientId = clientId.some),
+          groupId = groupId.some,
+          autoOffsetReset = AutoOffsetReset.Earliest,
+          autoCommit = false,
+        )
+        .readCommitted
 
       for {
         consumer <- KafkaConsumerOf[F].apply[String, ByteVector](config1)

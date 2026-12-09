@@ -12,6 +12,7 @@ import com.evolutiongaming.catshelper.*
 import com.evolutiongaming.catshelper.CatsHelper.*
 import com.evolutiongaming.retry.Retry.implicits.*
 import com.evolutiongaming.retry.{OnError, Strategy}
+import com.evolutiongaming.skafka.producer.ProducerOf
 import com.typesafe.config.Config
 import org.apache.pekko.actor.ActorSystem
 import org.apache.pekko.persistence.journal.AsyncWriteJournal
@@ -165,6 +166,24 @@ class KafkaJournal(config: Config) extends AsyncWriteJournal { actor =>
       .pure[Resource[IO, *]]
   }
 
+  /**
+   * Who writes each key's appends, deletes and purges: the shared producer (the default, for every
+   * key), a fence of [[KafkaJournalsRef.fences]], or nobody (CORE-875). A plugin that fences its
+   * writers overrides it.
+   */
+  def fenceOf: Resource[IO, FenceOf[IO]] = {
+    FenceOf
+      .unfenced[IO]
+      .pure[Resource[IO, *]]
+  }
+
+  /**
+   * The fences of this plugin: one transactional producer per fence id that a caller acquires.
+   */
+  def fences(config: KafkaJournalConfig, log: Log[IO]): Resource[IO, Fences[IO]] = {
+    Fences.make[IO](config.journal.kafka.producer, config.fencing, ProducerOf.apply1[IO](), log)
+  }
+
   def appendMetadataOf: Resource[IO, AppendMetadataOf[IO]] = {
     AppendMetadataOf
       .empty[IO]
@@ -231,6 +250,8 @@ class KafkaJournal(config: Config) extends AsyncWriteJournal { actor =>
           batching <- batching(config)
           cassandraClusterOf <- cassandraClusterOf
           jsonCodec <- jsonCodec(config).toResource
+          fenceOf <- fenceOf
+          fences <- fences(config, log)
           pair <- adapterOfWithJournals(
             toKey = toKey,
             origin = origin,
@@ -242,8 +263,9 @@ class KafkaJournal(config: Config) extends AsyncWriteJournal { actor =>
             batching = batching,
             log = log,
             cassandraClusterOf = cassandraClusterOf,
+            fenceOf = fenceOf,
           )(using logOf = logOf, randomIdOf = randomId, measureDuration = measureDuration, jsonCodec = jsonCodec)
-        } yield pair
+        } yield (pair, fences)
         val strategy = Strategy
           .fibonacci(100.millis)
           .cap(config.startTimeout)
@@ -272,9 +294,9 @@ class KafkaJournal(config: Config) extends AsyncWriteJournal { actor =>
               (pair, release)
           }
       }
-      (adapter, journals) = pair
+      ((adapter, journals), fences) = pair
       ref <- KafkaJournalsRef.actorSystemRef[IO](system).toResource
-      _ <- ref.set(KafkaJournalsRef(journals)).toResource
+      _ <- ref.set(KafkaJournalsRef(journals, fences)).toResource
     } yield adapter
   }
 
@@ -289,6 +311,7 @@ class KafkaJournal(config: Config) extends AsyncWriteJournal { actor =>
     batching: Batching[IO],
     log: Log[IO],
     cassandraClusterOf: CassandraClusterOf[IO],
+    fenceOf: FenceOf[IO],
   )(implicit
     logOf: LogOf[IO],
     randomIdOf: RandomIdOf[IO],
@@ -307,6 +330,7 @@ class KafkaJournal(config: Config) extends AsyncWriteJournal { actor =>
       batching = batching,
       appendMetadataOf = appendMetadataOf,
       cassandraClusterOf = cassandraClusterOf,
+      fenceOf = fenceOf,
     )
   }
 
@@ -339,6 +363,7 @@ class KafkaJournal(config: Config) extends AsyncWriteJournal { actor =>
       batching = batching,
       log = log,
       cassandraClusterOf = cassandraClusterOf,
+      fenceOf = FenceOf.unfenced[IO],
     ).map { case (adapter, _) => adapter }
   }
 

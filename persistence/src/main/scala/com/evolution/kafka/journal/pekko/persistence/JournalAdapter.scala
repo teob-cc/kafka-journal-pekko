@@ -59,6 +59,7 @@ object JournalAdapter {
       batching = batching,
       appendMetadataOf = appendMetadataOf,
       cassandraClusterOf = cassandraClusterOf,
+      fenceOf = FenceOf.unfenced[F],
     ).map { case (adapter, _) => adapter }
   }
 
@@ -78,6 +79,7 @@ object JournalAdapter {
     batching: Batching[F],
     appendMetadataOf: AppendMetadataOf[F],
     cassandraClusterOf: CassandraClusterOf[F],
+    fenceOf: FenceOf[F],
   ): Resource[F, (JournalAdapter[F], Journals[F])] = {
 
     def clientIdOf(config: CommonConfig) = config.clientId getOrElse "journal"
@@ -126,6 +128,7 @@ object JournalAdapter {
           consumerPoolConfig = config.consumerPool,
           consumerPoolMetrics = metrics.consumerPool,
           callTimeThresholds = config.callTimeThresholds,
+          fenceOf = fenceOf,
         )
         .map { _.withLogError(log) }
     }

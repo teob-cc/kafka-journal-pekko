@@ -52,6 +52,7 @@ object Journals {
     consumerPoolConfig: ConsumerPoolConfig,
     consumerPoolMetrics: Option[ConsumerPoolMetrics[F]],
     callTimeThresholds: Journal.CallTimeThresholds,
+    fenceOf: FenceOf[F],
   ): Resource[F, Journals[F]] = {
 
     val consumer = Consumer.make[F](config.kafka.consumer, config.pollTimeout)
@@ -79,6 +80,7 @@ object Journals {
         log,
         conversionMetrics,
         config.refuseShortReplay,
+        fenceOf,
       )
         .withLog(log, callTimeThresholds)
       journalMetrics.fold(withLog) { metrics => withLog.withMetrics(metrics) }
@@ -105,9 +107,15 @@ object Journals {
       log = log,
       conversionMetrics = conversionMetrics,
       refuseShortReplay = true,
+      fenceOf = FenceOf.unfenced[F],
     )
   }
 
+  /**
+   * @param fenceOf
+   *   who writes each key's appends, deletes and purges: the shared producer, a fence or nobody
+   *   (CORE-875)
+   */
   def apply[F[_]: Clock: RandomIdOf: Fail: JsonCodec: MeasureDuration](
     origin: Option[Origin],
     producer: Producer[F],
@@ -117,6 +125,7 @@ object Journals {
     log: Log[F],
     conversionMetrics: Option[ConversionMetrics[F]],
     refuseShortReplay: Boolean,
+    fenceOf: FenceOf[F],
   )(implicit
     F: MonadCancel[F, Throwable],
   ): Journals[F] = {
@@ -126,7 +135,7 @@ object Journals {
     of[F](
       eventual = eventualJournal,
       consumeActionRecords = ConsumeActionRecords[F](consumer),
-      produce = Produce[F](producer, origin),
+      produce = Produce.fenced[F](producer, origin, fenceOf),
       headCache = headCache,
       log = log,
       conversionMetrics = conversionMetrics,
@@ -559,7 +568,8 @@ object Journals {
     ): Resource[F, Consumer[F]] = {
       import com.evolution.kafka.journal.util.SkafkaHelper.*
 
-      val config1 = config.copy(groupId = None, autoCommit = false)
+      // committed records only: a fenced writer's aborted transactions never reach a reader (CORE-875)
+      val config1 = config.copy(groupId = None, autoCommit = false).readCommitted
 
       for {
         kafkaConsumer <- KafkaConsumerOf[F].apply[String, ByteVector](config1)
