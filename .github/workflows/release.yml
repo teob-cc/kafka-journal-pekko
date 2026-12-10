@@ -1,26 +1,29 @@
 name: Release
 
-# A deliberate release of cc.teob kafka-journal: Maven Central, then the platform Nexus, then the lambda-house mirror,
-# then the tag v<version> here. A master push publishes nothing (no snapshots: Central's are not enabled for cc.teob,
-# and nothing consumes them); teob and the other services depend on releases only, so a release is the one way a
-# change reaches them.
+# A deliberate release of cc.teob kafka-journal: Maven Central, then the lambda-house mirror, then the tag v<version>
+# here. A master push publishes nothing (no snapshots: Central's are not enabled for cc.teob, and nothing consumes
+# them); teob and the other services depend on releases only, so a release is the one way a change reaches them.
+#
+# The mirror is how a release reaches the Nexus: lambda-house/kafka-journal-pekko gets the released commit and the
+# tag, and its `mirror` branch publishes every v<version> tag not yet there to the lambda-house Nexus, the one
+# teob's builds resolve from. teob-cc has no Nexus of its own any more (the test environment's went with it,
+# INFRA-268).
 #
 # With `central: false` it skips Maven Central (no signing, no staging, no Central release) and does the rest: the
-# platform Nexus, the lambda-house mirror (which publishes to the lambda-house Nexus) and the tag. In-progress
-# versions go out this way, readable only with Nexus credentials; one that should be public is a later version
-# released with `central: true` (a released version cannot be released again).
+# mirror (so the Nexus) and the tag. In-progress versions go out this way, readable only with Nexus credentials;
+# one that should be public is a later version released with `central: true` (a released version cannot be
+# released again).
 #
 # Refuses to release a commit whose E2E (clone platform) run did not pass, and a version that was already released.
 # With dry_run it builds, signs and stages (with `central: false`: stages into target/repository unsigned), and lists
 # what would be published.
 #
-# Runs on teob-cc's own runners for public repositories ([self-hosted, test-public], see e2e.yml), never on
-# GitHub-hosted ones: the platform Nexus API admits private and Tailscale addresses only, which these runners reach it
-# from.
+# Runs on teob-cc's own runners for public repositories ([self-hosted, teob-cc-public], see e2e.yml), never on
+# GitHub-hosted ones.
 #
 # Secrets: SONATYPE_USER, SONATYPE_PASSWORD, GPG_SECRET, GPG_PASS (organisation-wide, shared with the cats-effect and
-# blaze forks; unused with `central: false`); NEXUS_USERNAME, NEXUS_PASSWORD in the `test` environment;
-# LAMBDA_HOUSE_MIRROR_APP_KEY and the variable LAMBDA_HOUSE_MIRROR_APP_ID for the mirror.
+# blaze forks; unused with `central: false`); LAMBDA_HOUSE_MIRROR_APP_KEY and the variable
+# LAMBDA_HOUSE_MIRROR_APP_ID for the mirror.
 on:
   workflow_dispatch:
     inputs:
@@ -29,7 +32,7 @@ on:
         required: true
         type: string
       central:
-        description: 'Release to Maven Central too; off: only the Nexuses, the lambda-house mirror and the tag'
+        description: 'Release to Maven Central too; off: only the lambda-house mirror (so its Nexus) and the tag'
         required: false
         default: true
         type: boolean
@@ -38,11 +41,6 @@ on:
         required: false
         default: false
         type: boolean
-      base_domain:
-        description: 'Base domain of the Nexus environment (nexus-api.<base_domain>)'
-        required: true
-        default: test.teob.cc
-        type: string
 
 concurrency:
   group: release
@@ -50,16 +48,12 @@ concurrency:
 
 env:
   VERSION: ${{ inputs.version }}
-  NEXUS_REGISTRY: nexus-api.${{ inputs.base_domain }}
   JAVA_TOOL_OPTIONS: "-Dcats.effect.tracing.mode=none -XX:+UseParallelGC -XX:GCTimeRatio=4 -XX:AdaptiveSizePolicyWeight=90 -XX:+UseStringDeduplication"
 
 jobs:
   release:
-    runs-on: [self-hosted, test-public]
+    runs-on: [self-hosted, teob-cc-public]
     timeout-minutes: 90
-
-    environment:
-      name: test
 
     permissions:
       contents: write # pushes the release tag
@@ -152,16 +146,9 @@ jobs:
           SONATYPE_USERNAME: ${{ secrets.SONATYPE_USER }}
           SONATYPE_PASSWORD: ${{ secrets.SONATYPE_PASSWORD }}
 
-      - name: Publish to Nexus
-        if: ${{ !inputs.dry_run }}
-        run: sbt publish
-        env:
-          PACKAGE_VERSION: ${{ inputs.version }}
-          NEXUS_USERNAME: ${{ secrets.NEXUS_USERNAME }}
-          NEXUS_PASSWORD: ${{ secrets.NEXUS_PASSWORD }}
-
       # teob-cc/kafka-journal-pekko is the source of truth; lambda-house/kafka-journal-pekko is a read-only copy that
-      # publishes each release to the lambda-house Nexus under the same version (its `mirror` branch does that).
+      # publishes each release to the lambda-house Nexus under the same version (its `mirror` branch does that, on a
+      # schedule or when dispatched there).
       # Hand it the commit just released, tagged v<version>, with a token of the lambda-house GitHub App
       # teob-cc-mirror (Contents + Workflows write on that repository only; a deploy key cannot push workflow changes).
       - name: Token for lambda-house/kafka-journal-pekko
@@ -200,11 +187,11 @@ jobs:
           CENTRAL: ${{ inputs.central }}
           DRY_RUN: ${{ inputs.dry_run }}
         run: |
-          if [ "$CENTRAL" = "true" ]; then TARGETS="Maven Central, $NEXUS_REGISTRY"; else TARGETS="$NEXUS_REGISTRY (not Maven Central)"; fi
+          if [ "$CENTRAL" = "true" ]; then TARGETS="Maven Central"; else TARGETS="the Nexus only (not Maven Central)"; fi
           if [ "$DRY_RUN" = "true" ]; then
             HEADING="Staged (dry run) for $TARGETS"
           else
-            HEADING="Released to $TARGETS, the lambda-house mirror and the tag v$VERSION"
+            HEADING="Released: $TARGETS, the lambda-house mirror (it publishes to the lambda-house Nexus) and the tag v$VERSION"
           fi
           echo "$HEADING"
           {
@@ -216,6 +203,6 @@ jobs:
             else
               echo "**Central:** skipped (central: false); a later version released with central: true goes public"
             fi
-            echo "**Nexus:** https://$NEXUS_REGISTRY/repository/maven-releases/cc/teob/"
+            echo "**Nexus:** through the mirror's next run (lambda-house/kafka-journal-pekko, workflow Mirror build)"
             echo "**Commit:** ${{ github.sha }}"
           } >> "$GITHUB_STEP_SUMMARY"
