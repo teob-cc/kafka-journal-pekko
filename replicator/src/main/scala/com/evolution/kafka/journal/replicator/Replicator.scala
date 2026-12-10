@@ -276,8 +276,24 @@ object Replicator {
       def cache: Option[Name => CacheMetrics[F]] = none
     }
 
+    /**
+     * Registers the replication latency as a summary, whatever `metrics.replication-latency-kind`
+     * says: use the overload with [[ReplicatorConfig]] to follow the configuration.
+     */
     def make[F[_]: Monad](registry: CollectorRegistry[F], clientId: ClientId): Resource[F, Replicator.Metrics[F]] = {
       make(registry, clientId, TopicReplicatorMetrics.ReplicationLatencyKind.Default)
+    }
+
+    /**
+     * Registers the metrics as `config` says: `metrics.replication-latency-kind` picks a summary or
+     * a histogram for the replication latency.
+     */
+    def make[F[_]: Monad](
+      registry: CollectorRegistry[F],
+      clientId: ClientId,
+      config: ReplicatorConfig,
+    ): Resource[F, Replicator.Metrics[F]] = {
+      make(registry, clientId, config.replicationLatencyKind)
     }
 
     def make[F[_]: Monad](
