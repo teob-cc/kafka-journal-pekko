@@ -65,8 +65,23 @@ class KafkaJournal(config: Config) extends AsyncWriteJournal { actor =>
   implicit val system: ActorSystem = context.system
   implicit val executor: ExecutionContextExecutor = context.dispatcher
 
-  implicit val ioRuntime: IORuntime = createIORuntime()
+  implicit val ioRuntime: IORuntime = {
+    val runtime = createIORuntime()
+    require(
+      runtime != null,
+      "createIORuntime() returned null: it runs in KafkaJournal's constructor, before the fields of a subclass " +
+        "are initialized, so an override must build the runtime or take it from `system`, not return a val of its own",
+    )
+    runtime
+  }
 
+  /**
+   * The runtime the plugin runs its effects on.
+   *
+   * It is called from this class's constructor, before the fields of a subclass are initialized. An
+   * override builds the runtime in the method, or takes it from something already initialized (such
+   * as `system` or `context`). A `val` of the subclass is still `null` here.
+   */
   protected def createIORuntime(): IORuntime = {
     val (blocking, blockingShutdown) = IORuntime.createDefaultBlockingExecutionContext("kafka-journal-blocking")
     val (scheduler, schedulerShutdown) = IORuntime.createDefaultScheduler("kafka-journal-scheduler")
