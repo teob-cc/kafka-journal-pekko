@@ -98,13 +98,16 @@ object Fence {
 /**
  * Who writes a key's actions: the shared producer, a fence, or nobody.
  *
- * The journal asks it once for every append, delete and purge, when it accepts the write, and the
- * write goes through that writer, however long it takes to get to Kafka: a write accepted under a
- * fence never moves to a fence of the same id acquired after it, here or elsewhere, but fails with
- * [[FenceError.Fenced]] (CORE-877). The Pekko plugin asks when the write reaches it, before
- * batching and serialization. A write the plugin has not yet received is not bound: a writer whose
- * ownership ends must have its writes settled before the next owner acquires the fence, as a Pekko
- * persistent actor does when it is stopped by a message it stashes while it persists.
+ * A journal asks it once for every append, delete and purge, when the write starts, and the write
+ * goes through that writer, however long it then takes to get to Kafka: it never moves to a fence
+ * of the same id acquired after it, here or elsewhere, but fails with [[FenceError.Fenced]]
+ * (CORE-877). A caller that knows the writer itself passes it with `Journals.apply(key, writer)`.
+ *
+ * The binding holds from the moment the writer is named, not from the moment the write was made: a
+ * write that waits before that, and meets a new owner, goes through the new owner's fence. The
+ * Pekko plugin's `WriterOf` can name the writer from the write itself, an ownership its events
+ * carry, which closes that window; its default asks this `FenceOf` when the adapter starts on the
+ * write.
  *
  * Markers always go through the shared producer: they are not writes of the entity.
  */

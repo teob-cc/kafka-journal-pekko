@@ -33,21 +33,65 @@ trait Journals[F[_]] {
 
   /**
    * The journal of `key` whose appends, deletes and purges go through `writer`, named by the caller
-   * when it accepted the write (CORE-877): see [[FenceOf]]. A journal not set up with fences
-   * refuses a fenced writer. The default ignores `writer`: an implementation that fences overrides
-   * it.
+   * when it accepted the write (CORE-877): see [[FenceOf]]. An implementation that cannot route
+   * writes through a writer fails closed: [[Journals.bound]] gives it the journal of `key` for an
+   * unfenced writer, and refuses the writes of any other.
    */
-  def apply(key: Key, writer: FenceOf.Writer[F]): Journal[F] = apply(key)
+  def apply(key: Key, writer: FenceOf.Writer[F]): Journal[F]
 }
 
 object Journals {
 
-  def empty[F[_]: Applicative]: Journals[F] = const(Journal.empty[F])
+  def empty[F[_]: MonadThrowable]: Journals[F] = const(Journal.empty[F])
 
-  def const[F[_]](journal: Journal[F]): Journals[F] = {
+  def const[F[_]: MonadThrowable](journal: Journal[F]): Journals[F] = {
     class Const
     new Const with Journals[F] {
       def apply(key: Key): Journal[F] = journal
+      def apply(key: Key, writer: FenceOf.Writer[F]): Journal[F] = bound(key, journal, writer)
+    }
+  }
+
+  /**
+   * `journal`, the journal of `key` of an implementation that cannot route writes through a writer,
+   * bound to `writer`: an unfenced writer writes through it, any other has its appends, deletes and
+   * purges refused with [[FenceError.Refused]], nothing sent. Reads go to `journal`.
+   */
+  def bound[F[_]: MonadThrowable](key: Key, journal: Journal[F], writer: FenceOf.Writer[F]): Journal[F] = {
+    writer match {
+      case FenceOf.Writer.Unfenced() =>
+        journal
+      case writer =>
+        val reason = writer match {
+          case FenceOf.Writer.Refused(reason) => reason
+          case _ => "the journal cannot write through a fence"
+        }
+        def refused[A]: F[A] = FenceError.Refused(key, reason).raiseError[F, A]
+        class Bound
+        new Bound with Journal[F] {
+          def append[A](
+            events: Nel[Event[A]],
+            metadata: RecordMetadata,
+            headers: Headers,
+          )(implicit
+            kafkaWrite: KafkaWrite[F, A],
+          ): F[PartitionOffset] = refused
+
+          def read[A](
+            from: SeqNr,
+          )(implicit
+            kafkaRead: KafkaRead[F, A],
+            eventualRead: EventualRead[F, A],
+          ): Stream[F, EventRecord[A]] = journal.read[A](from)
+
+          def pointer: F[Option[SeqNr]] = journal.pointer
+
+          def delete(to: DeleteTo): F[Option[PartitionOffset]] = refused
+
+          def purge: F[Option[PartitionOffset]] = refused
+
+          def mark(id: String): F[PartitionOffset] = journal.mark(id)
+        }
     }
   }
 
@@ -294,7 +338,7 @@ object Journals {
         journalOf(key, writes)
       }
 
-      override def apply(key: Key, writer: FenceOf.Writer[F]): Journal[F] = {
+      def apply(key: Key, writer: FenceOf.Writer[F]): Journal[F] = {
         journalOf(key, writesOf(key, writer).pure[F])
       }
 
@@ -659,7 +703,7 @@ object Journals {
       val self1 = self
       new Journals[F] {
         def apply(key: Key): Journal[F] = f(key, self1(key))
-        override def apply(key: Key, writer: FenceOf.Writer[F]): Journal[F] = f(key, self1(key, writer))
+        def apply(key: Key, writer: FenceOf.Writer[F]): Journal[F] = f(key, self1(key, writer))
       }
     }
 
@@ -689,7 +733,7 @@ object Journals {
       val self1 = self
       new Journals[G] {
         def apply(key: Key): Journal[G] = self1(key).mapK(fg, gf)
-        override def apply(key: Key, writer: FenceOf.Writer[G]): Journal[G] =
+        def apply(key: Key, writer: FenceOf.Writer[G]): Journal[G] =
           self1(key, writer.mapK(gf, fg)).mapK(fg, gf)
       }
     }

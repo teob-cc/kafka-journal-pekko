@@ -164,6 +164,8 @@ object JournalAdapterSpec {
 
     implicit val JournalsStateF: Journals[StateT] = new Journals[StateT] {
 
+      def apply(key: Key, writer: FenceOf.Writer[StateT]): Journal[StateT] = Journals.bound(key, apply(key), writer)
+
       def apply(key: Key): Journal[StateT] = new Journal[StateT] {
 
         def append[A](

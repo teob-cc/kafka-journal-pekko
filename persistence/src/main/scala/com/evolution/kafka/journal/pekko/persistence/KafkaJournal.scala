@@ -178,6 +178,14 @@ class KafkaJournal(config: Config) extends AsyncWriteJournal { actor =>
   }
 
   /**
+   * Names the writer of each write when the adapter starts on it (CORE-877). The default names the
+   * writer `fenceOf` gives for the key at that moment. A plugin whose writers carry their ownership
+   * in their events overrides it, to bind each write from the moment it was persisted: see
+   * [[WriterOf]].
+   */
+  def writerOf(fenceOf: FenceOf[IO]): WriterOf[IO] = WriterOf(fenceOf)
+
+  /**
    * The fences of this plugin: one transactional producer per fence id that a caller acquires.
    */
   def fences(config: KafkaJournalConfig, log: Log[IO]): Resource[IO, Fences[IO]] = {
@@ -264,6 +272,7 @@ class KafkaJournal(config: Config) extends AsyncWriteJournal { actor =>
             log = log,
             cassandraClusterOf = cassandraClusterOf,
             fenceOf = fenceOf,
+            writerOf = writerOf(fenceOf),
           )(using logOf = logOf, randomIdOf = randomId, measureDuration = measureDuration, jsonCodec = jsonCodec)
         } yield (pair, fences)
         val strategy = Strategy
@@ -301,12 +310,12 @@ class KafkaJournal(config: Config) extends AsyncWriteJournal { actor =>
   }
 
   /**
-   * The adapter, and the journals under it, writing each key through the writer `fenceOf` names
-   * (CORE-875).
+   * The adapter, and the journals under it: the adapter binds each write to the writer `writerOf`
+   * names, the journals ask `fenceOf` for the writes they are given directly (CORE-875).
    *
-   * With [[FenceOf.unfenced]], the default of [[fenceOf]], it calls the overload without `fenceOf`,
-   * so that a subclass that overrides that overload, compiled before fences existed, still has its
-   * override called. A plugin that fences its writers overrides this one.
+   * With [[FenceOf.unfenced]] and its [[WriterOf]], the defaults, it calls the overload without
+   * them, so that a subclass that overrides that overload, compiled before fences existed, still
+   * has its override called. A plugin that fences its writers overrides this one.
    */
   def adapterOfWithJournals[A](
     toKey: ToKey[IO],
@@ -320,6 +329,7 @@ class KafkaJournal(config: Config) extends AsyncWriteJournal { actor =>
     log: Log[IO],
     cassandraClusterOf: CassandraClusterOf[IO],
     fenceOf: FenceOf[IO],
+    writerOf: WriterOf[IO],
   )(implicit
     logOf: LogOf[IO],
     randomIdOf: RandomIdOf[IO],
@@ -327,7 +337,7 @@ class KafkaJournal(config: Config) extends AsyncWriteJournal { actor =>
     jsonCodec: JsonCodec[IO],
   ): Resource[IO, (JournalAdapter[IO], Journals[IO])] = {
 
-    if (FenceOf.isUnfenced(fenceOf)) {
+    if (FenceOf.isUnfenced(fenceOf) && WriterOf.isUnfenced(writerOf)) {
       adapterOfWithJournals(
         toKey = toKey,
         origin = origin,
@@ -353,6 +363,7 @@ class KafkaJournal(config: Config) extends AsyncWriteJournal { actor =>
         appendMetadataOf = appendMetadataOf,
         cassandraClusterOf = cassandraClusterOf,
         fenceOf = fenceOf,
+        writerOf = writerOf,
       )
     }
   }
@@ -390,6 +401,7 @@ class KafkaJournal(config: Config) extends AsyncWriteJournal { actor =>
       appendMetadataOf = appendMetadataOf,
       cassandraClusterOf = cassandraClusterOf,
       fenceOf = FenceOf.unfenced[IO],
+      writerOf = WriterOf(FenceOf.unfenced[IO]),
     )
   }
 
