@@ -300,6 +300,14 @@ class KafkaJournal(config: Config) extends AsyncWriteJournal { actor =>
     } yield adapter
   }
 
+  /**
+   * The adapter, and the journals under it, writing each key through the writer `fenceOf` names
+   * (CORE-875).
+   *
+   * With [[FenceOf.unfenced]], the default of [[fenceOf]], it calls the overload without `fenceOf`,
+   * so that a subclass that overrides that overload, compiled before fences existed, still has its
+   * override called. A plugin that fences its writers overrides this one.
+   */
   def adapterOfWithJournals[A](
     toKey: ToKey[IO],
     origin: Option[Origin],
@@ -319,6 +327,57 @@ class KafkaJournal(config: Config) extends AsyncWriteJournal { actor =>
     jsonCodec: JsonCodec[IO],
   ): Resource[IO, (JournalAdapter[IO], Journals[IO])] = {
 
+    if (FenceOf.isUnfenced(fenceOf)) {
+      adapterOfWithJournals(
+        toKey = toKey,
+        origin = origin,
+        serializer = serializer,
+        journalReadWrite = journalReadWrite,
+        config = config,
+        metrics = metrics,
+        appendMetadataOf = appendMetadataOf,
+        batching = batching,
+        log = log,
+        cassandraClusterOf = cassandraClusterOf,
+      )
+    } else {
+      JournalAdapter.makeWithJournals[IO, A](
+        toKey = toKey,
+        origin = origin,
+        serializer = serializer,
+        journalReadWrite = journalReadWrite,
+        config = config,
+        metrics = metrics,
+        log = log,
+        batching = batching,
+        appendMetadataOf = appendMetadataOf,
+        cassandraClusterOf = cassandraClusterOf,
+        fenceOf = fenceOf,
+      )
+    }
+  }
+
+  /**
+   * The adapter, and the journals under it, with no fences: every write takes the shared producer.
+   */
+  def adapterOfWithJournals[A](
+    toKey: ToKey[IO],
+    origin: Option[Origin],
+    serializer: EventSerializer[IO, A],
+    journalReadWrite: JournalReadWrite[IO, A],
+    config: KafkaJournalConfig,
+    metrics: JournalAdapter.Metrics[IO],
+    appendMetadataOf: AppendMetadataOf[IO],
+    batching: Batching[IO],
+    log: Log[IO],
+    cassandraClusterOf: CassandraClusterOf[IO],
+  )(implicit
+    logOf: LogOf[IO],
+    randomIdOf: RandomIdOf[IO],
+    measureDuration: MeasureDuration[IO],
+    jsonCodec: JsonCodec[IO],
+  ): Resource[IO, (JournalAdapter[IO], Journals[IO])] = {
+
     JournalAdapter.makeWithJournals[IO, A](
       toKey = toKey,
       origin = origin,
@@ -330,7 +389,7 @@ class KafkaJournal(config: Config) extends AsyncWriteJournal { actor =>
       batching = batching,
       appendMetadataOf = appendMetadataOf,
       cassandraClusterOf = cassandraClusterOf,
-      fenceOf = fenceOf,
+      fenceOf = FenceOf.unfenced[IO],
     )
   }
 
@@ -363,7 +422,6 @@ class KafkaJournal(config: Config) extends AsyncWriteJournal { actor =>
       batching = batching,
       log = log,
       cassandraClusterOf = cassandraClusterOf,
-      fenceOf = FenceOf.unfenced[IO],
     ).map { case (adapter, _) => adapter }
   }
 

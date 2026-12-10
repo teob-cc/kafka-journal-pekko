@@ -145,8 +145,8 @@ object JournalAdapter {
       )
       journals <- journal(eventualJournal)(using kafkaConsumerOf, kafkaProducerOf, headCacheOf1)
     } yield {
-      val adapter = JournalAdapter[F, A](journals, toKey, serializer, journalReadWrite, appendMetadataOf)
-        .withBatching(batching)
+      val adapter =
+        JournalAdapter[F, A](journals, toKey, serializer, journalReadWrite, appendMetadataOf, fenceOf, batching)
       (adapter, journals)
     }
   }
@@ -158,6 +158,25 @@ object JournalAdapter {
     journalReadWrite: JournalReadWrite[F, A],
     appendMetadataOf: AppendMetadataOf[F],
   ): JournalAdapter[F] = {
+    apply(journals, toKey, serializer, journalReadWrite, appendMetadataOf, FenceOf.unfenced[F], Batching.all[F])
+  }
+
+  /**
+   * @param fenceOf
+   *   names the writer of a write or a delete when it reaches the adapter, before batching and
+   *   serialization; every batch of the write goes through that writer (CORE-877)
+   * @param batching
+   *   splits a write into the appends it is made of, one after another
+   */
+  def apply[F[_]: Monad, A](
+    journals: Journals[F],
+    toKey: ToKey[F],
+    serializer: EventSerializer[F, A],
+    journalReadWrite: JournalReadWrite[F, A],
+    appendMetadataOf: AppendMetadataOf[F],
+    fenceOf: FenceOf[F],
+    batching: Batching[F],
+  ): JournalAdapter[F] = {
 
     implicit val kafkaRead: KafkaRead[F, A] = journalReadWrite.kafkaRead
     implicit val kafkaWrite: KafkaWrite[F, A] = journalReadWrite.kafkaWrite
@@ -166,15 +185,21 @@ object JournalAdapter {
     new JournalAdapter[F] {
 
       def write(aws: Seq[AtomicWrite]): F[List[Try[Unit]]] = {
-        val prs = aws.flatMap(_.payload)
-        prs.toList.toNel.foldMapM { prs =>
-          val persistenceId = prs.head.persistenceId
+        aws.flatMap(_.payload).headOption.foldMapM { head =>
           for {
-            key <- toKey(persistenceId)
-            events <- prs.traverse(serializer.toEvent)
-            metadata <- appendMetadataOf(key, prs, events)
-            journal = journals(key)
-            _ <- journal.append(events, metadata.metadata, metadata.headers)
+            key <- toKey(head.persistenceId)
+            writer <- fenceOf(key)
+            journal = journals(key, writer)
+            groups <- if (aws.size <= 1) List(aws.toList).pure[F] else batching(aws.toList)
+            _ <- groups.traverse_ { group =>
+              group.flatMap(_.payload).toNel.traverse_ { prs =>
+                for {
+                  events <- prs.traverse(serializer.toEvent)
+                  metadata <- appendMetadataOf(key, prs, events)
+                  _ <- journal.append(events, metadata.metadata, metadata.headers)
+                } yield {}
+              }
+            }
           } yield {
             List.empty[Try[Unit]]
           }
@@ -184,7 +209,8 @@ object JournalAdapter {
       def delete(persistenceId: PersistenceId, to: DeleteTo): F[Unit] = {
         for {
           key <- toKey(persistenceId)
-          _ <- journals(key).delete(to)
+          writer <- fenceOf(key)
+          _ <- journals(key, writer).delete(to)
         } yield {}
       }
 

@@ -4,7 +4,7 @@ import cats.effect.*
 import cats.effect.std.{Queue, Semaphore}
 import cats.effect.syntax.all.*
 import cats.syntax.all.*
-import cats.Applicative
+import cats.{Applicative, ~>}
 import com.evolution.kafka.journal.util.SkafkaHelper.*
 import com.evolutiongaming.catshelper.{FromTry, Log}
 import com.evolutiongaming.skafka.producer.{Producer, ProducerConfig, ProducerOf, ProducerRecord, RecordMetadata}
@@ -28,7 +28,7 @@ final case class FenceId(value: String) {
  * its next incarnation acquires a fence and recovers.
  */
 sealed abstract class FenceError(msg: String, cause: Option[Throwable])
-    extends RuntimeException(msg, cause.orNull)
+extends RuntimeException(msg, cause.orNull)
 
 object FenceError {
 
@@ -37,25 +37,31 @@ object FenceError {
    * fence was replaced or released, or its producer failed for good. The write did not land.
    */
   final case class Fenced(id: FenceId, cause: Option[Throwable])
-      extends FenceError(s"fence $id is gone, the write did not land", cause)
+  extends FenceError(s"fence $id is gone, the write did not land", cause)
 
   /**
    * The commit's outcome is unknown: the write may have landed. The fence is gone; a new fence of
    * the id waits for the transaction to end, so a recovery after it reads what is true.
    */
   final case class Uncertain(id: FenceId, cause: Throwable)
-      extends FenceError(s"fence $id: the outcome of the commit is unknown", cause.some)
+  extends FenceError(s"fence $id: the outcome of the commit is unknown", cause.some)
 
-  /** The transaction was aborted; the write did not land, and the fence stays live. */
+  /**
+   * The transaction was aborted; the write did not land, and the fence stays live.
+   */
   final case class Aborted(id: FenceId, cause: Throwable)
-      extends FenceError(s"fence $id: the transaction was aborted, the write did not land", cause.some)
+  extends FenceError(s"fence $id: the transaction was aborted, the write did not land", cause.some)
 
-  /** A key whose writes must be fenced has no fence to write through. Nothing was sent. */
+  /**
+   * A key whose writes must be fenced has no fence to write through. Nothing was sent.
+   */
   final case class Refused(key: Key, reason: String)
-      extends FenceError(s"$key: write refused, no fence: $reason", None)
+  extends FenceError(s"$key: write refused, no fence: $reason", None)
 }
 
-/** One writer's fence: its producer sends inside the fence's transactions. */
+/**
+ * One writer's fence: its producer sends inside the fence's transactions.
+ */
 trait Fence[F[_]] {
 
   def id: FenceId
@@ -66,15 +72,41 @@ trait Fence[F[_]] {
    */
   def producer: Journals.Producer[F]
 
-  /** Whether the fence is still live: not taken over, replaced, released or failed. */
+  /**
+   * Whether the fence is still live: not taken over, replaced, released or failed.
+   */
   def live: F[Boolean]
+}
+
+object Fence {
+
+  implicit class FenceOps[F[_]](val self: Fence[F]) extends AnyVal {
+
+    def mapK[G[_]](fg: F ~> G, gf: G ~> F): Fence[G] = {
+      val self1 = self
+      new Fence[G] {
+        def id: FenceId = self1.id
+        val producer: Journals.Producer[G] = { (record: ProducerRecord[String, ByteVector]) =>
+          fg(self1.producer.send(record))
+        }
+        def live: G[Boolean] = fg(self1.live)
+      }
+    }
+  }
 }
 
 /**
  * Who writes a key's actions: the shared producer, a fence, or nobody.
  *
- * The journal asks it for every append, delete and purge. Markers always go through the shared
- * producer: they are not writes of the entity.
+ * The journal asks it once for every append, delete and purge, when it accepts the write, and the
+ * write goes through that writer, however long it takes to get to Kafka: a write accepted under a
+ * fence never moves to a fence of the same id acquired after it, here or elsewhere, but fails with
+ * [[FenceError.Fenced]] (CORE-877). The Pekko plugin asks when the write reaches it, before
+ * batching and serialization. A write the plugin has not yet received is not bound: a writer whose
+ * ownership ends must have its writes settled before the next owner acquires the fence, as a Pekko
+ * persistent actor does when it is stopped by a message it stashes while it persists.
+ *
+ * Markers always go through the shared producer: they are not writes of the entity.
  */
 trait FenceOf[F[_]] {
 
@@ -87,16 +119,41 @@ object FenceOf {
 
   object Writer {
 
-    /** Today's path: the shared idempotent producer, no transaction. */
+    /**
+     * Today's path: the shared idempotent producer, no transaction.
+     */
     final case class Unfenced[F[_]]() extends Writer[F]
 
     final case class Fenced[F[_]](fence: Fence[F]) extends Writer[F]
 
-    /** The write fails with [[FenceError.Refused]] before anything is sent. */
+    /**
+     * The write fails with [[FenceError.Refused]] before anything is sent.
+     */
     final case class Refused[F[_]](reason: String) extends Writer[F]
+
+    implicit class WriterOps[F[_]](val self: Writer[F]) extends AnyVal {
+
+      def mapK[G[_]](fg: F ~> G, gf: G ~> F): Writer[G] = self match {
+        case Unfenced() => Unfenced[G]()
+        case Fenced(fence) => Fenced[G](fence.mapK(fg, gf))
+        case Refused(reason) => Refused[G](reason)
+      }
+    }
   }
 
-  def unfenced[F[_]: Applicative]: FenceOf[F] = { (_: Key) => (Writer.Unfenced[F](): Writer[F]).pure[F] }
+  private final class Unfenced[F[_]: Applicative] extends FenceOf[F] {
+    def apply(key: Key): F[Writer[F]] = (Writer.Unfenced[F](): Writer[F]).pure[F]
+  }
+
+  /**
+   * Every write takes the shared producer: no fencing.
+   */
+  def unfenced[F[_]: Applicative]: FenceOf[F] = new Unfenced[F]
+
+  /**
+   * Whether `fenceOf` is [[unfenced]].
+   */
+  def isUnfenced(fenceOf: FenceOf[?]): Boolean = fenceOf.isInstanceOf[Unfenced[?]]
 }
 
 /**
@@ -104,8 +161,8 @@ object FenceOf {
  *   how long a fence waits after a write for more before it begins the transaction; zero begins at
  *   once, and still takes every write that queued meanwhile into the same transaction
  * @param transactionTimeout
- *   the producer's `transaction.timeout.ms`, also its `max.block.ms`: how long an open
- *   transaction of a dead writer holds `read_committed` readers at most
+ *   the producer's `transaction.timeout.ms`, also its `max.block.ms`: how long an open transaction
+ *   of a dead writer holds `read_committed` readers at most
  * @param bufferMemory
  *   the producer's `buffer.memory`, per fence
  */
@@ -119,24 +176,32 @@ object FencesConfig {
   val default: FencesConfig = FencesConfig()
 }
 
-/** The fences of this node, one per id at most. */
+/**
+ * The fences of this node, one per id at most.
+ */
 trait Fences[F[_]] {
 
   /**
-   * The live fence of `id` on this node, or, when there is none (never acquired, released or gone),
-   * a new one: a producer with `transactional.id = id` whose `initTransactions` fences every earlier
-   * producer of `id`, here or on another node, and ends its open transaction. Returns once that is
-   * done.
+   * Takes the ownership of `id`: a new fence, always, a producer with `transactional.id = id` whose
+   * `initTransactions` fences every earlier producer of `id`, here or on another node, and ends its
+   * open transaction. Returns once that is done.
+   *
+   * A fence of `id` this node still holds is released first, even when it looks live: it may have
+   * been taken over by another node without having tried a write since, and only a fresh epoch at
+   * the broker stops that node from committing during this owner's recovery (CORE-877).
    */
   def acquire(id: FenceId): F[Fence[F]]
 
   /**
-   * A new fence of `id`, always: a live one is released first, and from then on fails every write
-   * with [[FenceError.Fenced]].
+   * The fence of `id` this node holds, while it is live as far as this node knows; no call to the
+   * broker. For writers that share an ownership already taken with [[acquire]]: a fence taken over
+   * by another node is found out at its next write, which fails with [[FenceError.Fenced]].
    */
-  def renew(id: FenceId): F[Fence[F]]
+  def current(id: FenceId): F[Option[Fence[F]]]
 
-  /** Releases the fence of `id`: it fails every write from now on, and its producer is closed. */
+  /**
+   * Releases the fence of `id`: it fails every write from now on, and its producer is closed.
+   */
   def release(id: FenceId): F[Unit]
 }
 
@@ -146,7 +211,7 @@ object Fences {
     class Empty
     new Empty with Fences[F] {
       def acquire(id: FenceId): F[Fence[F]] = unsupported(id)
-      def renew(id: FenceId): F[Fence[F]] = unsupported(id)
+      def current(id: FenceId): F[Option[Fence[F]]] = none[Fence[F]].pure[F]
       def release(id: FenceId): F[Unit] = ().pure[F]
       private def unsupported(id: FenceId): F[Fence[F]] =
         new IllegalStateException(s"fence $id: fencing is not set up").raiseError[F, Fence[F]]
@@ -173,6 +238,10 @@ object Fences {
         common = producerConfig.common.copy(clientId = s"$clientId-${ id.value }".some),
         acks = com.evolutiongaming.skafka.producer.Acks.All,
         idempotence = true,
+        // a transactional producer is idempotent, and Kafka refuses idempotence without retries or
+        // with more than 5 requests in flight; the shared producer raises its retries the same way
+        retries = producerConfig.retries max 10,
+        maxInFlightRequestsPerConnection = producerConfig.maxInFlightRequestsPerConnection min 5,
         transactionalId = id.value.some,
         transactionTimeout = config.transactionTimeout,
         maxBlock = config.transactionTimeout,
@@ -221,16 +290,15 @@ object Fences {
       class Main
       new Main with Fences[F] {
 
-        def acquire(id: FenceId): F[Fence[F]] = locked(id) {
-          entries.get.map { _.get(id) }.flatMap {
-            case Some(entry) =>
-              entry.fence.live.ifM(entry.fence.pure[F].widen[Fence[F]], create(id))
-            case None =>
-              create(id)
+        def acquire(id: FenceId): F[Fence[F]] = locked(id) { create(id) }
+
+        def current(id: FenceId): F[Option[Fence[F]]] = {
+          entries.get.flatMap {
+            _.get(id).flatTraverse { entry =>
+              entry.fence.live.map { live => if (live) (entry.fence: Fence[F]).some else none }
+            }
           }
         }
-
-        def renew(id: FenceId): F[Fence[F]] = locked(id) { create(id) }
 
         def release(id: FenceId): F[Unit] = locked(id) { releaseEntry(id) }
       }
@@ -249,7 +317,16 @@ object Fences {
     result: Deferred[F, Either[Throwable, PartitionOffset]],
   )
 
-  /** How a failed transaction ends the fence, if it does. */
+  /**
+   * A commit timed out, and its retry failed too: the first commit may have landed, whatever the
+   * retry's error says.
+   */
+  private[journal] final case class CommitUncertain(cause: Throwable, timeout: Throwable)
+  extends RuntimeException(s"the commit timed out ($timeout), and its retry failed: $cause", cause)
+
+  /**
+   * How a failed transaction ends the fence, if it does.
+   */
   private[journal] sealed trait Failure
 
   private[journal] object Failure {
@@ -262,8 +339,14 @@ object Fences {
 
     def of(e: Throwable): Failure = {
       val all = causes(e)
+      if (all.exists { _.isInstanceOf[CommitUncertain] }) Uncertain
+      else ofKafka(all)
+    }
+
+    private def ofKafka(all: List[Throwable]): Failure = {
       def any(p: Throwable => Boolean) = all.exists(p)
-      if (any {
+      if (
+        any {
           case _: kafka.ProducerFencedException => true
           case _: kafka.InvalidProducerEpochException => true
           case _: kafka.TransactionalIdAuthorizationException => true
@@ -272,14 +355,17 @@ object Fences {
           case _: kafka.OutOfOrderSequenceException => true
           case _: IllegalStateException => true
           case _ => false
-        })
+        }
+      )
         Fatal
-      else if (any {
+      else if (
+        any {
           case _: kafka.TimeoutException => true
           case _: kafka.InterruptException => true
           case _: InterruptedException => true
           case _ => false
-        })
+        }
+      )
         Uncertain
       else Abortable
     }
@@ -336,12 +422,19 @@ object Fences {
         }
     }
 
+    /**
+     * A commit that timed out is retried once. Whatever then fails the retry, a fencing error too,
+     * the first commit may have landed: the outcome stays unknown ([[CommitUncertain]]).
+     */
     private def commit: F[Unit] = {
       kafkaProducer
         .commitTransaction
         .handleErrorWith { e =>
-          // a commit that timed out may be retried, and either ends it or times out again
-          if (Failure.of(e) == Failure.Uncertain) kafkaProducer.commitTransaction else e.raiseError[F, Unit]
+          if (Failure.of(e) == Failure.Uncertain) {
+            kafkaProducer.commitTransaction.adaptError { case e1 => CommitUncertain(e1, e) }
+          } else {
+            e.raiseError[F, Unit]
+          }
         }
     }
 
@@ -358,29 +451,29 @@ object Fences {
           batch.zip(offsets).traverse_ { case (pending, offset) => pending.result.complete(offset.asRight) }
         case Left(e) =>
           def failAll(error: FenceError) = batch.traverse_ { _.result.complete(error.asLeft) }
+          // only this batch was sent: a write queued behind it, or offered later, never was, and
+          // fails as fenced, not as uncertain
+          def uncertain(cause: Throwable) = end(FenceError.Fenced(id, cause.some)) *>
+            failAll(FenceError.Uncertain(id, cause))
           Failure.of(e) match {
             case Failure.Fatal =>
               val error = FenceError.Fenced(id, e.some)
               end(error) *> failAll(error)
             case Failure.Uncertain =>
-              val error = FenceError.Uncertain(id, e)
-              end(error) *> failAll(error)
+              uncertain(e)
             case Failure.Abortable =>
               kafkaProducer.abortTransaction.attempt.flatMap {
-                case Right(()) =>
-                  failAll(FenceError.Aborted(id, e))
-                case Left(e1) =>
-                  val error = FenceError.Uncertain(id, e1)
-                  end(error) *> failAll(error)
+                case Right(()) => failAll(FenceError.Aborted(id, e))
+                case Left(e1) => uncertain(e1)
               }
           }
       }
     }
 
     /**
-     * Only the wait for the first write can be cancelled: a round that holds writes runs to its end,
-     * so a release waits for the transaction in flight (at most the transaction timeout) and never
-     * leaves a caller without an answer.
+     * Only the wait for the first write can be cancelled: a round that holds writes runs to its
+     * end, so a release waits for the transaction in flight (at most the transaction timeout) and
+     * never leaves a caller without an answer.
      */
     private[journal] def worker(window: FiniteDuration): F[Unit] = {
       val round = Async[F].uncancelable { poll =>
@@ -426,7 +519,9 @@ object Fences {
         }
         _ <- fence
           .worker(config.commitWindow)
-          .onError { case e => log.error(s"fence $id: worker failed: $e", e) *> fence.end(FenceError.Fenced(id, e.some)) }
+          .onError { case e =>
+            log.error(s"fence $id: worker failed: $e", e) *> fence.end(FenceError.Fenced(id, e.some))
+          }
           .background
       } yield fence
     }

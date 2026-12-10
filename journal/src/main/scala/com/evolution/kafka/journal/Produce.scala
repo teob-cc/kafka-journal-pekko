@@ -63,26 +63,37 @@ private[journal] object Produce {
   }
 
   /**
-   * Appends, deletes and purges go through the writer `fenceOf` names for their key: the shared
-   * producer, a fence (in its transactions), or nobody ([[FenceError.Refused]]). Markers always go
-   * through the shared producer (CORE-875).
+   * The writes of a journal whose keys may be fenced (CORE-875): `fenceOf` names a key's writer
+   * when the journal accepts a write, and `produce` sends it through that writer.
    */
-  def fenced[F[_]: MonadThrowable: Clock](
+  final case class Fencing[F[_]](fenceOf: FenceOf[F], produce: FenceOf.Writer[F] => Produce[F])
+
+  /**
+   * Appends, deletes and purges go through the writer they are bound to: the shared producer, a
+   * fence (in its transactions), or nobody ([[FenceError.Refused]]). Markers always go through the
+   * shared producer.
+   */
+  def fencing[F[_]: MonadThrowable: Clock](
     producer: Journals.Producer[F],
     origin: Option[Origin],
     fenceOf: FenceOf[F],
   )(implicit
     actionToProducerRecord: ActionToProducerRecord[F],
-  ): Produce[F] = {
+  ): Fencing[F] = {
     val shared = ProduceAction(producer)
-    val writes: ProduceAction[F] = { (action: Action) =>
-      fenceOf(action.key).flatMap {
-        case FenceOf.Writer.Unfenced() => shared(action)
-        case FenceOf.Writer.Fenced(fence) => ProduceAction(fence.producer).apply(action)
-        case FenceOf.Writer.Refused(reason) => FenceError.Refused(action.key, reason).raiseError[F, PartitionOffset]
-      }
+    val unfenced = apply(shared, shared, origin, Version.current)
+    def produce(writer: FenceOf.Writer[F]): Produce[F] = writer match {
+      case FenceOf.Writer.Unfenced() =>
+        unfenced
+      case FenceOf.Writer.Fenced(fence) =>
+        apply(ProduceAction(fence.producer), shared, origin, Version.current)
+      case FenceOf.Writer.Refused(reason) =>
+        val refused: ProduceAction[F] = { (action: Action) =>
+          FenceError.Refused(action.key, reason).raiseError[F, PartitionOffset]
+        }
+        apply(refused, shared, origin, Version.current)
     }
-    apply(writes, shared, origin, Version.current)
+    Fencing(fenceOf, produce)
   }
 
   def apply[F[_]: MonadThrowable: Clock](
