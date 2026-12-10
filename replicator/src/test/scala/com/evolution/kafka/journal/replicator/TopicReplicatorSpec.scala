@@ -1148,6 +1148,8 @@ object TopicReplicatorSpec {
       }
     }
 
+    def position(partition: Partition): StateT[Offset] = StateT { state => (state, Offset.min) }
+
     val commit: TopicCommit[StateT] = offsets => {
       StateT.unit { state =>
         val offsets1 = offsets.mapKV { case (partition, offset) => (partition.value, offset.value) }

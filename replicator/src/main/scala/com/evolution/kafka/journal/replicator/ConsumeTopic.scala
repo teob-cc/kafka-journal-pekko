@@ -69,9 +69,20 @@ private[journal] object ConsumeTopic {
                 .lift
                 .map { _ => Map.empty[Partition, Offset] }
             }
+          val committed = RebalanceCallback
+            .api[F]
+            .committed(partitions)
+            .map { offsets => offsets.map { case (partition, offset) => (partition.partition, offset.offset) } }
+            .handleErrorWith { e =>
+              log
+                .warn(s"cannot read the committed offsets of ${ partitions1.mkString_(",") }: $e")
+                .lift
+                .map { _ => Map.empty[Partition, Offset] }
+            }
           for {
             logStart <- logStart
-            _ <- topicFlow.assign(partitions1, logStart).lift
+            committed <- committed
+            _ <- topicFlow.assign(partitions1, logStart, committed).lift
             _ <- topicCommit.onPartitionsAssigned(partitions1)
           } yield {}
         }
@@ -88,33 +99,73 @@ private[journal] object ConsumeTopic {
       }
     }
 
+    /*
+     * The consumer's position after a poll is past the records replicated, and past the transaction
+     * markers and aborted records that follow them, which a `read_committed` consumer never returns.
+     * Committing it, not the offset after the last record, records that progress, so that a log
+     * start moved past a marker is not taken for records lost (CORE-877).
+     */
+    def positions(consumer: TopicConsumer[F], offsets: Map[Partition, Offset]): F[Map[Partition, Offset]] = {
+      offsets
+        .toList
+        .traverse {
+          case (partition, offset) =>
+            consumer
+              .position(partition)
+              .map { position => (partition, position max offset) }
+              .handleError { _ => (partition, offset) }
+        }
+        .map { _.toMap }
+    }
+
     retry {
       (consumer, topicFlowOf(topic))
         .tupled
         .use {
           case (consumer, topicFlow) =>
             val listener = rebalanceListenerOf(topicFlow, consumer.commit)
+            def commit(offsets: Map[Partition, Offset]): F[Unit] = {
+              offsets.toNem.traverse_ { offsets =>
+                consumer
+                  .commit(offsets)
+                  .handleErrorWith { e => log.error(s"commit failed for $offsets: $e", e) }
+              }
+            }
+
+            /*
+             * A poll can move a partition's position past a transaction marker, or aborted records,
+             * and return none of its records: the marker follows the last records committed, in the
+             * same fetch or the next. The partitions committed by the last poll are checked once more,
+             * and their position committed if it moved (CORE-877).
+             */
+            def moved(pending: Map[Partition, Offset]): F[Map[Partition, Offset]] = {
+              pending
+                .toList
+                .traverseFilter {
+                  case (partition, offset) =>
+                    consumer
+                      .position(partition)
+                      .map { position => if (position > offset) (partition, position).some else none }
+                      .handleError { _ => none }
+                }
+                .map { _.toMap }
+            }
+
             for {
               _ <- consumer.subscribe(listener)
               a <- consumer
                 .poll
-                .mapM { records =>
-                  records
-                    .toNem
-                    .foldMapM { records =>
-                      for {
-                        offsets <- topicFlow(records)
-                        _ <- offsets
-                          .toNem
-                          .traverse { offsets =>
-                            consumer
-                              .commit(offsets)
-                              .handleErrorWith { e => log.error(s"commit failed for $offsets: $e", e) }
-                          }
-                      } yield {}
+                .foldM(Map.empty[Partition, Offset]) { (pending, records) =>
+                  for {
+                    replicated <- records.toNem.fold(Map.empty[Partition, Offset].pure[F]) { records =>
+                      topicFlow(records).flatMap { positions(consumer, _) }
                     }
+                    moved <- moved(pending -- replicated.keySet)
+                    committed = replicated ++ moved
+                    _ <- commit(committed)
+                  } yield committed
                 }
-                .drain
+                .void
             } yield a
         }
     }

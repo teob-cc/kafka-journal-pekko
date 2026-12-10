@@ -12,6 +12,7 @@ import com.evolutiongaming.catshelper.*
 import com.evolutiongaming.catshelper.CatsHelper.*
 import com.evolutiongaming.retry.Retry.implicits.*
 import com.evolutiongaming.retry.{OnError, Strategy}
+import com.evolutiongaming.skafka.producer.ProducerOf
 import com.typesafe.config.Config
 import org.apache.pekko.actor.ActorSystem
 import org.apache.pekko.persistence.journal.AsyncWriteJournal
@@ -165,6 +166,32 @@ class KafkaJournal(config: Config) extends AsyncWriteJournal { actor =>
       .pure[Resource[IO, *]]
   }
 
+  /**
+   * Who writes each key's appends, deletes and purges: the shared producer (the default, for every
+   * key), a fence of [[KafkaJournalsRef.fences]], or nobody (CORE-875). A plugin that fences its
+   * writers overrides it.
+   */
+  def fenceOf: Resource[IO, FenceOf[IO]] = {
+    FenceOf
+      .unfenced[IO]
+      .pure[Resource[IO, *]]
+  }
+
+  /**
+   * Names the writer of each write when the adapter starts on it (CORE-877). The default names the
+   * writer `fenceOf` gives for the key at that moment. A plugin whose writers carry their ownership
+   * in their events overrides it, to bind each write from the moment it was persisted: see
+   * [[WriterOf]].
+   */
+  def writerOf(fenceOf: FenceOf[IO]): WriterOf[IO] = WriterOf(fenceOf)
+
+  /**
+   * The fences of this plugin: one transactional producer per fence id that a caller acquires.
+   */
+  def fences(config: KafkaJournalConfig, log: Log[IO]): Resource[IO, Fences[IO]] = {
+    Fences.make[IO](config.journal.kafka.producer, config.fencing, ProducerOf.apply1[IO](), log)
+  }
+
   def appendMetadataOf: Resource[IO, AppendMetadataOf[IO]] = {
     AppendMetadataOf
       .empty[IO]
@@ -231,6 +258,8 @@ class KafkaJournal(config: Config) extends AsyncWriteJournal { actor =>
           batching <- batching(config)
           cassandraClusterOf <- cassandraClusterOf
           jsonCodec <- jsonCodec(config).toResource
+          fenceOf <- fenceOf
+          fences <- fences(config, log)
           pair <- adapterOfWithJournals(
             toKey = toKey,
             origin = origin,
@@ -242,8 +271,10 @@ class KafkaJournal(config: Config) extends AsyncWriteJournal { actor =>
             batching = batching,
             log = log,
             cassandraClusterOf = cassandraClusterOf,
+            fenceOf = fenceOf,
+            writerOf = writerOf(fenceOf),
           )(using logOf = logOf, randomIdOf = randomId, measureDuration = measureDuration, jsonCodec = jsonCodec)
-        } yield pair
+        } yield (pair, fences)
         val strategy = Strategy
           .fibonacci(100.millis)
           .cap(config.startTimeout)
@@ -272,12 +303,74 @@ class KafkaJournal(config: Config) extends AsyncWriteJournal { actor =>
               (pair, release)
           }
       }
-      (adapter, journals) = pair
+      ((adapter, journals), fences) = pair
       ref <- KafkaJournalsRef.actorSystemRef[IO](system).toResource
-      _ <- ref.set(KafkaJournalsRef(journals)).toResource
+      _ <- ref.set(KafkaJournalsRef(journals, fences)).toResource
     } yield adapter
   }
 
+  /**
+   * The adapter, and the journals under it: the adapter binds each write to the writer `writerOf`
+   * names, the journals ask `fenceOf` for the writes they are given directly (CORE-875).
+   *
+   * With [[FenceOf.unfenced]] and its [[WriterOf]], the defaults, it calls the overload without
+   * them, so that a subclass that overrides that overload, compiled before fences existed, still
+   * has its override called. A plugin that fences its writers overrides this one.
+   */
+  def adapterOfWithJournals[A](
+    toKey: ToKey[IO],
+    origin: Option[Origin],
+    serializer: EventSerializer[IO, A],
+    journalReadWrite: JournalReadWrite[IO, A],
+    config: KafkaJournalConfig,
+    metrics: JournalAdapter.Metrics[IO],
+    appendMetadataOf: AppendMetadataOf[IO],
+    batching: Batching[IO],
+    log: Log[IO],
+    cassandraClusterOf: CassandraClusterOf[IO],
+    fenceOf: FenceOf[IO],
+    writerOf: WriterOf[IO],
+  )(implicit
+    logOf: LogOf[IO],
+    randomIdOf: RandomIdOf[IO],
+    measureDuration: MeasureDuration[IO],
+    jsonCodec: JsonCodec[IO],
+  ): Resource[IO, (JournalAdapter[IO], Journals[IO])] = {
+
+    if (FenceOf.isUnfenced(fenceOf) && WriterOf.isUnfenced(writerOf)) {
+      adapterOfWithJournals(
+        toKey = toKey,
+        origin = origin,
+        serializer = serializer,
+        journalReadWrite = journalReadWrite,
+        config = config,
+        metrics = metrics,
+        appendMetadataOf = appendMetadataOf,
+        batching = batching,
+        log = log,
+        cassandraClusterOf = cassandraClusterOf,
+      )
+    } else {
+      JournalAdapter.makeWithJournals[IO, A](
+        toKey = toKey,
+        origin = origin,
+        serializer = serializer,
+        journalReadWrite = journalReadWrite,
+        config = config,
+        metrics = metrics,
+        log = log,
+        batching = batching,
+        appendMetadataOf = appendMetadataOf,
+        cassandraClusterOf = cassandraClusterOf,
+        fenceOf = fenceOf,
+        writerOf = writerOf,
+      )
+    }
+  }
+
+  /**
+   * The adapter, and the journals under it, with no fences: every write takes the shared producer.
+   */
   def adapterOfWithJournals[A](
     toKey: ToKey[IO],
     origin: Option[Origin],
@@ -307,6 +400,8 @@ class KafkaJournal(config: Config) extends AsyncWriteJournal { actor =>
       batching = batching,
       appendMetadataOf = appendMetadataOf,
       cassandraClusterOf = cassandraClusterOf,
+      fenceOf = FenceOf.unfenced[IO],
+      writerOf = WriterOf(FenceOf.unfenced[IO]),
     )
   }
 

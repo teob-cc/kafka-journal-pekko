@@ -52,6 +52,33 @@ class ConsumeTopicTest extends AsyncFunSuite with Matchers {
     }
   }
 
+  test("a poll that only moves past a commit marker after the committed records commits the position") {
+    val state = State(commands =
+      List(
+        Command.AssignPartitions(partitions),
+        Command.ProduceRecords(recordsOf(recordOf(partition = 0, offset = 0)).toSortedMap),
+        Command.MovePosition(Partition.min, Offset.unsafe(2)),
+        Command.ProduceRecords(Map.empty),
+      ),
+    )
+
+    subscriptionFlow.run(state).unsafeToFuture().map {
+      case (result, _) =>
+        result.actions shouldEqual List(
+          Action.ReleaseConsumer,
+          Action.ReleaseTopicFlow(topic),
+          Action.Commit(Nem.of((Partition.min, Offset.unsafe(2)))),
+          Action.Commit(Nem.of((Partition.min, Offset.min))),
+          Action.Poll(recordsOf(recordOf(partition = 0, offset = 0))),
+          Action.CommitAssignPartitions(partitions),
+          Action.FlowAssignPartitions(partitions),
+          Action.Subscribe()(RebalanceListener1.empty[StateT]),
+          Action.AcquireTopicFlow(topic),
+          Action.AcquireConsumer,
+        )
+    }
+  }
+
   test("retry") {
     val state = State(commands =
       List(
@@ -135,6 +162,7 @@ object ConsumeTopicTest {
   final case class State(
     commands: List[Command] = List.empty,
     actions: List[Action] = List.empty,
+    positions: Map[Partition, Offset] = Map.empty,
   ) {
 
     def +(action: Action): State = copy(actions = action :: actions)
@@ -202,7 +230,11 @@ object ConsumeTopicTest {
         }
         val topicFlow: TopicFlow[StateT] = new TopicFlow[StateT] {
 
-          def assign(partitions: Nes[Partition], logStart: Map[Partition, Offset]): StateT[Unit] = {
+          def assign(
+            partitions: Nes[Partition],
+            logStart: Map[Partition, Offset],
+            committed: Map[Partition, Offset],
+          ): StateT[Unit] = {
             StateT.unit {
               _ + Action.FlowAssignPartitions(partitions)
             }
@@ -265,6 +297,10 @@ object ConsumeTopicTest {
             case Command.ProduceRecords(records) =>
               IO.pure((state, records.some.pure[Try]))
 
+            case Command.MovePosition(partition, offset) =>
+              val state1 = state.copy(positions = state.positions.updated(partition, offset))
+              IO.pure((state1, Map.empty[Partition, Nel[ConsRecord]].some.pure[Try]))
+
             case Command.RevokePartitions(partitions) =>
               state
                 .actions
@@ -293,6 +329,10 @@ object ConsumeTopicTest {
         }
 
         Stream.whileSome(stateT)
+      }
+
+      def position(partition: Partition): StateT[Offset] = StateT.pure { state =>
+        (state, state.positions.getOrElse(partition, Offset.min))
       }
 
       val commit: TopicCommit[StateT] = {
@@ -382,6 +422,11 @@ object ConsumeTopicTest {
     final case class RevokePartitions(partitions: Nes[Partition]) extends Command
 
     final case class Fail(error: Throwable) extends Command
+
+    /**
+     * A poll that returns no records, but moves the partition's position: past a commit marker
+     */
+    final case class MovePosition(partition: Partition, offset: Offset) extends Command
   }
 
   sealed abstract class Action

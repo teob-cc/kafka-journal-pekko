@@ -25,17 +25,73 @@ import scala.util.Try
 
 trait Journals[F[_]] {
 
+  /**
+   * The journal of `key`. A journal set up with fences asks its `FenceOf` for the writer of each
+   * append, delete and purge when the write starts.
+   */
   def apply(key: Key): Journal[F]
+
+  /**
+   * The journal of `key` whose appends, deletes and purges go through `writer`, named by the caller
+   * when it accepted the write (CORE-877): see [[FenceOf]]. An implementation that cannot route
+   * writes through a writer fails closed: [[Journals.bound]] gives it the journal of `key` for an
+   * unfenced writer, and refuses the writes of any other.
+   */
+  def apply(key: Key, writer: FenceOf.Writer[F]): Journal[F]
 }
 
 object Journals {
 
-  def empty[F[_]: Applicative]: Journals[F] = const(Journal.empty[F])
+  def empty[F[_]: MonadThrowable]: Journals[F] = const(Journal.empty[F])
 
-  def const[F[_]](journal: Journal[F]): Journals[F] = {
+  def const[F[_]: MonadThrowable](journal: Journal[F]): Journals[F] = {
     class Const
     new Const with Journals[F] {
       def apply(key: Key): Journal[F] = journal
+      def apply(key: Key, writer: FenceOf.Writer[F]): Journal[F] = bound(key, journal, writer)
+    }
+  }
+
+  /**
+   * `journal`, the journal of `key` of an implementation that cannot route writes through a writer,
+   * bound to `writer`: an unfenced writer writes through it, any other has its appends, deletes and
+   * purges refused with [[FenceError.Refused]], nothing sent. Reads go to `journal`.
+   */
+  def bound[F[_]: MonadThrowable](key: Key, journal: Journal[F], writer: FenceOf.Writer[F]): Journal[F] = {
+    writer match {
+      case FenceOf.Writer.Unfenced() =>
+        journal
+      case writer =>
+        val reason = writer match {
+          case FenceOf.Writer.Refused(reason) => reason
+          case _ => "the journal cannot write through a fence"
+        }
+        def refused[A]: F[A] = FenceError.Refused(key, reason).raiseError[F, A]
+        class Bound
+        new Bound with Journal[F] {
+          def append[A](
+            events: Nel[Event[A]],
+            metadata: RecordMetadata,
+            headers: Headers,
+          )(implicit
+            kafkaWrite: KafkaWrite[F, A],
+          ): F[PartitionOffset] = refused
+
+          def read[A](
+            from: SeqNr,
+          )(implicit
+            kafkaRead: KafkaRead[F, A],
+            eventualRead: EventualRead[F, A],
+          ): Stream[F, EventRecord[A]] = journal.read[A](from)
+
+          def pointer: F[Option[SeqNr]] = journal.pointer
+
+          def delete(to: DeleteTo): F[Option[PartitionOffset]] = refused
+
+          def purge: F[Option[PartitionOffset]] = refused
+
+          def mark(id: String): F[PartitionOffset] = journal.mark(id)
+        }
     }
   }
 
@@ -52,6 +108,7 @@ object Journals {
     consumerPoolConfig: ConsumerPoolConfig,
     consumerPoolMetrics: Option[ConsumerPoolMetrics[F]],
     callTimeThresholds: Journal.CallTimeThresholds,
+    fenceOf: FenceOf[F],
   ): Resource[F, Journals[F]] = {
 
     val consumer = Consumer.make[F](config.kafka.consumer, config.pollTimeout)
@@ -79,6 +136,7 @@ object Journals {
         log,
         conversionMetrics,
         config.refuseShortReplay,
+        fenceOf,
       )
         .withLog(log, callTimeThresholds)
       journalMetrics.fold(withLog) { metrics => withLog.withMetrics(metrics) }
@@ -105,9 +163,15 @@ object Journals {
       log = log,
       conversionMetrics = conversionMetrics,
       refuseShortReplay = true,
+      fenceOf = FenceOf.unfenced[F],
     )
   }
 
+  /**
+   * @param fenceOf
+   *   who writes each key's appends, deletes and purges: the shared producer, a fence or nobody
+   *   (CORE-875)
+   */
   def apply[F[_]: Clock: RandomIdOf: Fail: JsonCodec: MeasureDuration](
     origin: Option[Origin],
     producer: Producer[F],
@@ -117,6 +181,7 @@ object Journals {
     log: Log[F],
     conversionMetrics: Option[ConversionMetrics[F]],
     refuseShortReplay: Boolean,
+    fenceOf: FenceOf[F],
   )(implicit
     F: MonadCancel[F, Throwable],
   ): Journals[F] = {
@@ -131,6 +196,7 @@ object Journals {
       log = log,
       conversionMetrics = conversionMetrics,
       refuseShortReplay = refuseShortReplay,
+      fencing = Produce.fencing[F](producer, origin, fenceOf).some,
     )
   }
 
@@ -160,6 +226,10 @@ object Journals {
    *   a replay that would start at or below `deleteTo`, with no epoch record retained above it,
    *   fails with [[ShortReplayError]]. With `false` it starts at `deleteTo + 1`, as Pekko's journal
    *   contract expects from a journal whose callers keep their state in a snapshot store
+   * @param produce
+   *   produces the markers, and every write when there is no `fencing`
+   * @param fencing
+   *   names the writer of each append, delete and purge, and produces it through that writer
    */
   def of[F[_]: RandomIdOf: MeasureDuration](
     eventual: EventualJournal[F],
@@ -169,12 +239,26 @@ object Journals {
     log: Log[F],
     conversionMetrics: Option[ConversionMetrics[F]],
     refuseShortReplay: Boolean,
+    fencing: Option[Produce.Fencing[F]] = None,
   )(implicit
     F: MonadCancel[F, Throwable],
   ): Journals[F] = {
 
     val appendMarker = AppendMarker(produce)
-    val appendEvents = AppendEvents(produce)
+
+    def writesOf(key: Key, writer: FenceOf.Writer[F]): Produce[F] = {
+      fencing.fold {
+        writer match {
+          case FenceOf.Writer.Unfenced() =>
+            produce
+          case _ =>
+            Produce.const(FenceError.Refused(
+              key,
+              "the journal is not set up for fences",
+            ).raiseError[F, PartitionOffset])
+        }
+      } { _.produce(writer) }
+    }
 
     def kafkaWriteWithMetrics[A](
       implicit
@@ -248,6 +332,21 @@ object Journals {
     new Main with Journals[F] {
 
       def apply(key: Key): Journal[F] = {
+        val writes = fencing.fold(produce.pure[F]) { fencing =>
+          fencing.fenceOf(key).map { fencing.produce }
+        }
+        journalOf(key, writes)
+      }
+
+      def apply(key: Key, writer: FenceOf.Writer[F]): Journal[F] = {
+        journalOf(key, writesOf(key, writer).pure[F])
+      }
+
+      /**
+       * @param writes
+       *   the producer of an append, delete or purge, run once when the write starts
+       */
+      def journalOf(key: Key, writes: F[Produce[F]]): Journal[F] = {
         new Main with Journal[F] {
 
           def append[A](
@@ -258,8 +357,9 @@ object Journals {
             kafkaWrite: KafkaWrite[F, A],
           ): F[PartitionOffset] = {
             for {
+              writes <- writes
               _ <- EpochMark.of(key, events.toList, headers).liftTo[F]
-              result <- appendEvents(key, events, metadata, headers)(using kafkaWriteWithMetrics)
+              result <- AppendEvents(writes).apply(key, events, metadata, headers)(using kafkaWriteWithMetrics)
             } yield result
           }
 
@@ -462,17 +562,20 @@ object Journals {
              * consumers, but a delete past the head would then name events that never existed, and
              * the short-replay refusal (`replayFrom`) would refuse a replay for them.
              */
-            pointer.flatMap { seqNr =>
-              seqNr.traverse { seqNr =>
-                produce.delete(key, seqNr.toDeleteTo min to)
+            for {
+              writes <- writes
+              seqNr <- pointer
+              result <- seqNr.traverse { seqNr =>
+                writes.delete(key, seqNr.toDeleteTo min to)
               }
-            }
+            } yield result
           }
 
           def purge: F[Option[PartitionOffset]] = {
-            produce
-              .purge(key)
-              .map { _.some }
+            for {
+              writes <- writes
+              result <- writes.purge(key)
+            } yield result.some
           }
 
           def mark(id: String): F[PartitionOffset] = {
@@ -559,7 +662,8 @@ object Journals {
     ): Resource[F, Consumer[F]] = {
       import com.evolution.kafka.journal.util.SkafkaHelper.*
 
-      val config1 = config.copy(groupId = None, autoCommit = false)
+      // committed records only: a fenced writer's aborted transactions never reach a reader (CORE-875)
+      val config1 = config.copy(groupId = None, autoCommit = false).readCommitted
 
       for {
         kafkaConsumer <- KafkaConsumerOf[F].apply[String, ByteVector](config1)
@@ -592,36 +696,46 @@ object Journals {
 
   implicit class JournalsOps[F[_]](val self: Journals[F]) extends AnyVal {
 
+    /**
+     * Wraps every journal of `self` with `f`, keeping the writer a caller names.
+     */
+    private def mapJournal(f: (Key, Journal[F]) => Journal[F]): Journals[F] = {
+      val self1 = self
+      new Journals[F] {
+        def apply(key: Key): Journal[F] = f(key, self1(key))
+        def apply(key: Key, writer: FenceOf.Writer[F]): Journal[F] = f(key, self1(key, writer))
+      }
+    }
+
     def withLog(
       log: Log[F],
       config: Journal.CallTimeThresholds = Journal.CallTimeThresholds.default,
     )(implicit
       F: FlatMap[F],
       measureDuration: MeasureDuration[F],
-    ): Journals[F] = { (key: Key) =>
-      self(key).withLog(key, log, config)
-    }
+    ): Journals[F] = mapJournal { (key, journal) => journal.withLog(key, log, config) }
 
     def withLogError(
       log: Log[F],
     )(implicit
       F: MonadThrowable[F],
       measureDuration: MeasureDuration[F],
-    ): Journals[F] = {
-      (key: Key) => self(key).withLogError(key, log)
-    }
+    ): Journals[F] = mapJournal { (key, journal) => journal.withLogError(key, log) }
 
     def withMetrics(
       metrics: JournalMetrics[F],
     )(implicit
       F: MonadThrowable[F],
       measureDuration: MeasureDuration[F],
-    ): Journals[F] = { (key: Key) =>
-      self(key).withMetrics(key.topic, metrics)
-    }
+    ): Journals[F] = mapJournal { (key, journal) => journal.withMetrics(key.topic, metrics) }
 
-    def mapK[G[_]](fg: F ~> G, gf: G ~> F): Journals[G] = { (key: Key) =>
-      self(key).mapK(fg, gf)
+    def mapK[G[_]](fg: F ~> G, gf: G ~> F): Journals[G] = {
+      val self1 = self
+      new Journals[G] {
+        def apply(key: Key): Journal[G] = self1(key).mapK(fg, gf)
+        def apply(key: Key, writer: FenceOf.Writer[G]): Journal[G] =
+          self1(key, writer.mapK(gf, fg)).mapK(fg, gf)
+      }
     }
   }
 }

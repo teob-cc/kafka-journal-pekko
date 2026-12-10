@@ -381,7 +381,10 @@ private[journal] object TopicCache {
       config: ConsumerConfig,
       pollTimeout: FiniteDuration = 10.millis,
     ): Resource[F, Consumer[F]] = {
-      val config1 = config.copy(autoOffsetReset = AutoOffsetReset.Earliest, groupId = None, autoCommit = false)
+      // committed records only (CORE-875)
+      val config1 = config
+        .copy(autoOffsetReset = AutoOffsetReset.Earliest, groupId = None, autoCommit = false)
+        .readCommitted
       for {
         consumer <- KafkaConsumerOf[F].apply[String, Unit](config1)
       } yield {

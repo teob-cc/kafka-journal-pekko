@@ -62,18 +62,69 @@ private[journal] object Produce {
     apply(produceAction, origin)
   }
 
+  /**
+   * The writes of a journal whose keys may be fenced (CORE-875): `fenceOf` names a key's writer
+   * when the journal accepts a write, and `produce` sends it through that writer.
+   */
+  final case class Fencing[F[_]](fenceOf: FenceOf[F], produce: FenceOf.Writer[F] => Produce[F])
+
+  /**
+   * Appends, deletes and purges go through the writer they are bound to: the shared producer, a
+   * fence (in its transactions), or nobody ([[FenceError.Refused]]). Markers always go through the
+   * shared producer.
+   */
+  def fencing[F[_]: MonadThrowable: Clock](
+    producer: Journals.Producer[F],
+    origin: Option[Origin],
+    fenceOf: FenceOf[F],
+  )(implicit
+    actionToProducerRecord: ActionToProducerRecord[F],
+  ): Fencing[F] = {
+    val shared = ProduceAction(producer)
+    val unfenced = apply(shared, shared, origin, Version.current)
+    def produce(writer: FenceOf.Writer[F]): Produce[F] = writer match {
+      case FenceOf.Writer.Unfenced() =>
+        unfenced
+      case FenceOf.Writer.Fenced(fence) =>
+        apply(ProduceAction(fence.producer), shared, origin, Version.current)
+      case FenceOf.Writer.Refused(reason) =>
+        val refused: ProduceAction[F] = { (action: Action) =>
+          FenceError.Refused(action.key, reason).raiseError[F, PartitionOffset]
+        }
+        apply(refused, shared, origin, Version.current)
+    }
+    Fencing(fenceOf, produce)
+  }
+
   def apply[F[_]: MonadThrowable: Clock](
     produceAction: ProduceAction[F],
     origin: Option[Origin],
     version: Version = Version.current,
+  ): Produce[F] = apply(produceAction, produceAction, origin, version)
+
+  /**
+   * @param marks
+   *   produces the markers; `writes` produces everything else
+   */
+  def apply[F[_]: MonadThrowable: Clock](
+    writes: ProduceAction[F],
+    marks: ProduceAction[F],
+    origin: Option[Origin],
+    version: Version,
   ): Produce[F] = {
 
-    def send(action: Action) = {
-      produceAction(action).adaptError {
+    // a fence's error stays as it is, so that a caller can tell a fenced write from a failed one
+    def adapt(action: Action, produced: F[PartitionOffset]) = {
+      produced.adaptError {
+        case e: FenceError => e
         case e =>
           JournalError(s"failed to produce $action", e)
       }
     }
+
+    def send(action: Action) = adapt(action, writes(action))
+
+    def sendMark(action: Action) = adapt(action, marks(action))
 
     class Main
     new Main with Produce[F] {
@@ -130,7 +181,7 @@ private[journal] object Produce {
           timestamp <- Clock[F].instant
           id = randomId.value
           action = Action.Mark(key, timestamp, id, origin, version.some)
-          result <- send(action)
+          result <- sendMark(action)
         } yield result
       }
     }

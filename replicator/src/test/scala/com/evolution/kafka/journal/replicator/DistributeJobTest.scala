@@ -57,6 +57,8 @@ class DistributeJobTest extends AsyncFunSuite with Matchers {
               Set(partition0, partition1, partition2).pure[IO]
             }
             def assignment: IO[Set[TopicPartition]] = Set.empty[TopicPartition].pure[IO]
+
+            def position(partition: TopicPartition): IO[Offset] = Offset.min.pure[IO]
           }
           consumer.pure[Resource[IO, *]]
         }

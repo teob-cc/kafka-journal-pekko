@@ -59,6 +59,8 @@ object JournalAdapter {
       batching = batching,
       appendMetadataOf = appendMetadataOf,
       cassandraClusterOf = cassandraClusterOf,
+      fenceOf = FenceOf.unfenced[F],
+      writerOf = WriterOf(FenceOf.unfenced[F]),
     ).map { case (adapter, _) => adapter }
   }
 
@@ -78,6 +80,8 @@ object JournalAdapter {
     batching: Batching[F],
     appendMetadataOf: AppendMetadataOf[F],
     cassandraClusterOf: CassandraClusterOf[F],
+    fenceOf: FenceOf[F],
+    writerOf: WriterOf[F],
   ): Resource[F, (JournalAdapter[F], Journals[F])] = {
 
     def clientIdOf(config: CommonConfig) = config.clientId getOrElse "journal"
@@ -126,6 +130,7 @@ object JournalAdapter {
           consumerPoolConfig = config.consumerPool,
           consumerPoolMetrics = metrics.consumerPool,
           callTimeThresholds = config.callTimeThresholds,
+          fenceOf = fenceOf,
         )
         .map { _.withLogError(log) }
     }
@@ -142,8 +147,8 @@ object JournalAdapter {
       )
       journals <- journal(eventualJournal)(using kafkaConsumerOf, kafkaProducerOf, headCacheOf1)
     } yield {
-      val adapter = JournalAdapter[F, A](journals, toKey, serializer, journalReadWrite, appendMetadataOf)
-        .withBatching(batching)
+      val adapter =
+        JournalAdapter[F, A](journals, toKey, serializer, journalReadWrite, appendMetadataOf, writerOf.some, batching)
       (adapter, journals)
     }
   }
@@ -155,6 +160,26 @@ object JournalAdapter {
     journalReadWrite: JournalReadWrite[F, A],
     appendMetadataOf: AppendMetadataOf[F],
   ): JournalAdapter[F] = {
+    apply(journals, toKey, serializer, journalReadWrite, appendMetadataOf, none[WriterOf[F]], Batching.all[F])
+  }
+
+  /**
+   * @param writerOf
+   *   names the writer of a write or a delete when the adapter starts on it, before batching and
+   *   serialization; every batch of the write goes through that writer (CORE-877). Without it,
+   *   `journals` route each write themselves
+   * @param batching
+   *   splits a write into the appends it is made of, one after another
+   */
+  def apply[F[_]: Monad, A](
+    journals: Journals[F],
+    toKey: ToKey[F],
+    serializer: EventSerializer[F, A],
+    journalReadWrite: JournalReadWrite[F, A],
+    appendMetadataOf: AppendMetadataOf[F],
+    writerOf: Option[WriterOf[F]],
+    batching: Batching[F],
+  ): JournalAdapter[F] = {
 
     implicit val kafkaRead: KafkaRead[F, A] = journalReadWrite.kafkaRead
     implicit val kafkaWrite: KafkaWrite[F, A] = journalReadWrite.kafkaWrite
@@ -163,15 +188,20 @@ object JournalAdapter {
     new JournalAdapter[F] {
 
       def write(aws: Seq[AtomicWrite]): F[List[Try[Unit]]] = {
-        val prs = aws.flatMap(_.payload)
-        prs.toList.toNel.foldMapM { prs =>
-          val persistenceId = prs.head.persistenceId
+        aws.flatMap(_.payload).toList.toNel.foldMapM { prs =>
           for {
-            key <- toKey(persistenceId)
-            events <- prs.traverse(serializer.toEvent)
-            metadata <- appendMetadataOf(key, prs, events)
-            journal = journals(key)
-            _ <- journal.append(events, metadata.metadata, metadata.headers)
+            key <- toKey(prs.head.persistenceId)
+            journal <- writerOf.fold(journals(key).pure[F]) { _.append(key, prs).map { journals(key, _) } }
+            groups <- if (aws.size <= 1) List(aws.toList).pure[F] else batching(aws.toList)
+            _ <- groups.traverse_ { group =>
+              group.flatMap(_.payload).toNel.traverse_ { prs =>
+                for {
+                  events <- prs.traverse(serializer.toEvent)
+                  metadata <- appendMetadataOf(key, prs, events)
+                  _ <- journal.append(events, metadata.metadata, metadata.headers)
+                } yield {}
+              }
+            }
           } yield {
             List.empty[Try[Unit]]
           }
@@ -181,7 +211,8 @@ object JournalAdapter {
       def delete(persistenceId: PersistenceId, to: DeleteTo): F[Unit] = {
         for {
           key <- toKey(persistenceId)
-          _ <- journals(key).delete(to)
+          journal <- writerOf.fold(journals(key).pure[F]) { _.delete(key).map { journals(key, _) } }
+          _ <- journal.delete(to)
         } yield {}
       }
 

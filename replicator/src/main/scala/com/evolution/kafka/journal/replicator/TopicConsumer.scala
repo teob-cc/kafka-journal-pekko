@@ -17,6 +17,12 @@ private[journal] trait TopicConsumer[F[_]] {
 
   def poll: Stream[F, Map[Partition, Nel[ConsRecord]]]
 
+  /**
+   * The offset of the partition's next record: past the records polled, and past the transaction
+   * markers and aborted records skipped after them (CORE-877)
+   */
+  def position(partition: Partition): F[Offset]
+
   def commit: TopicCommit[F]
 }
 
@@ -47,6 +53,10 @@ private[journal] object TopicConsumer {
             (partition.partition, records)
           }
         Stream.repeat(records)
+      }
+
+      def position(partition: Partition): F[Offset] = {
+        consumer.position(TopicPartition(topic, partition))
       }
 
       def commit: TopicCommit[F] = commit1
