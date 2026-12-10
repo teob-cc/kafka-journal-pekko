@@ -56,7 +56,9 @@ class JournalFencingIntSpec extends AsyncWordSpec with JournalSuite {
 
   private def fenceId = IO { FenceId(s"journal-fencing-int.${ UUID.randomUUID() }") }
 
-  /** A pool of fences, and journals that write every key through the fence held in `current`. */
+  /**
+   * A pool of fences, and journals that write every key through the fence held in `current`.
+   */
   private def poolOf(headCache: Boolean): Resource[IO, (Fences[IO], Ref[IO, Option[Fence[IO]]], Journals[IO])] = {
     for {
       config <- config.liftTo[IO].toResource
@@ -69,7 +71,8 @@ class JournalFencingIntSpec extends AsyncWordSpec with JournalSuite {
         }
       }
       headCache <-
-        if (headCache) HeadCacheOf[IO](HeadCacheMetrics.empty[IO].some).apply(config.journal.kafka.consumer, eventualJournal)
+        if (headCache)
+          HeadCacheOf[IO](HeadCacheMetrics.empty[IO].some).apply(config.journal.kafka.consumer, eventualJournal)
         else Resource.pure[IO, HeadCache[IO]](HeadCache.empty[IO])
       consumer = Journals.Consumer.make[IO](config.journal.kafka.consumer, config.journal.pollTimeout)
     } yield {
@@ -90,9 +93,10 @@ class JournalFencingIntSpec extends AsyncWordSpec with JournalSuite {
 
   /**
    * A producer of `id` that is not a fence: it opens a transaction, appends `seqNrs` to `key`, and
-   * leaves the transaction to `end`.
+   * leaves the transaction to `end`, while the producer is still open. Closing the producer ends an
+   * open transaction itself: it aborts it.
    */
-  private def openTransaction(id: FenceId, key: Key, seqNrs: Int*)(end: KafkaProducer[IO] => IO[Unit]) = {
+  private def openTransaction[A](id: FenceId, key: Key, seqNrs: Int*)(end: KafkaProducer[IO] => IO[A]): IO[A] = {
     val resource = for {
       config <- config.liftTo[IO].toResource
       producerConfig = config
@@ -114,8 +118,8 @@ class JournalFencingIntSpec extends AsyncWordSpec with JournalSuite {
         _ <- kafkaProducer.initTransactions
         _ <- kafkaProducer.beginTransaction
         _ <- append(key, events(seqNrs*), RecordMetadata.empty, Headers.empty)
-        _ <- end(kafkaProducer)
-      } yield ()
+        a <- end(kafkaProducer)
+      } yield a
     }
   }
 
@@ -181,11 +185,15 @@ class JournalFencingIntSpec extends AsyncWordSpec with JournalSuite {
             for {
               id <- fenceId
               key <- Key.random[IO]("journal")
-              // the dead writer: its transaction stays open, and its producer is closed
-              _ <- openTransaction(id, key, 1, 2, 3) { _ => IO.unit }
-              start <- IO.monotonic
-              fence <- fences.acquire(id)
-              _ <- current.set(fence.some)
+              // the dead writer: its transaction stays open, and its producer too, until the next
+              // fence of its id is acquired; a producer closed first would abort it itself
+              start <- openTransaction(id, key, 1, 2, 3) { _ =>
+                for {
+                  start <- IO.monotonic
+                  fence <- fences.acquire(id)
+                  _ <- current.set(fence.some)
+                } yield start
+              }
               _ <- journals(key).append(events(1))
               seqNrs <- replay(journals(key))
               end <- IO.monotonic
@@ -193,6 +201,58 @@ class JournalFencingIntSpec extends AsyncWordSpec with JournalSuite {
               // well within the dead writer's transaction timeout (1 minute)
               _ = (end - start) should be < 30.seconds
               _ <- replicated(key)(1)
+            } yield {}
+        }
+        result.run(2.minutes)
+      }
+
+      s"fail a write bound to a fence acquired again on this node before it was sent, $name" in {
+        val result = poolOf(headCache).use {
+          case (fences, current, journals) =>
+            for {
+              id <- fenceId
+              key <- Key.random[IO]("journal")
+              fenceA <- fences.acquire(id)
+              _ <- current.set(fenceA.some)
+              _ <- journals(key).append(events(1, 2))
+              // a write accepted under A, delayed until the owner has taken the id again
+              stale = journals(key, FenceOf.Writer.Fenced(fenceA))
+              fenceB <- fences.acquire(id)
+              _ <- current.set(fenceB.some)
+              lost <- stale.append(events(3)).attempt
+              _ = lost.left.toOption.collect { case e: FenceError.Fenced => e.id } shouldEqual id.some
+              _ <- journals(key).append(events(3))
+              seqNrs <- replay(journals(key))
+              _ = seqNrs shouldEqual List(1, 2, 3)
+              _ <- replicated(key)(1, 2, 3)
+            } yield {}
+        }
+        result.run(2.minutes)
+      }
+
+      s"fence out another pool's writer when it takes the id back, though its own fence looks live, $name" in {
+        val result = (poolOf(headCache), poolOf(headCache)).tupled.use {
+          case ((fencesA, currentA, journalsA), (fencesB, currentB, journalsB)) =>
+            for {
+              id <- fenceId
+              key <- Key.random[IO]("journal")
+              fenceA <- fencesA.acquire(id)
+              _ <- currentA.set(fenceA.some)
+              _ <- journalsA(key).append(events(1))
+              fenceB <- fencesB.acquire(id)
+              _ <- currentB.set(fenceB.some)
+              _ <- journalsB(key).append(events(2))
+              // A has not written since B took over: its fence still looks live here
+              liveA <- fenceA.live
+              _ = liveA shouldEqual true
+              fenceA1 <- fencesA.acquire(id)
+              _ <- currentA.set(fenceA1.some)
+              lost <- journalsB(key).append(events(3)).attempt
+              _ = lost.left.toOption.collect { case e: FenceError.Fenced => e.id } shouldEqual id.some
+              _ <- journalsA(key).append(events(3))
+              seqNrs <- replay(journalsA(key))
+              _ = seqNrs shouldEqual List(1, 2, 3)
+              _ <- replicated(key)(1, 2, 3)
             } yield {}
         }
         result.run(2.minutes)
