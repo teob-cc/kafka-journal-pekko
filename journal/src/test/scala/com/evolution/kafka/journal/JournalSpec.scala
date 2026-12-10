@@ -38,7 +38,7 @@ class JournalSpec extends AnyWordSpec with Matchers {
 
       val seqNrLast = seqNrs.lastOption
 
-      def createAndAppend(f: (SeqNrJournal[F], Option[Offset]) => F[Assertion]) = {
+      def createAndAppend(f: (SeqNrJournal[F], Offset) => F[Assertion]) = {
         withJournal { journal =>
           def append(seqNrs: Nel[SeqNr]) = {
             journal
@@ -47,7 +47,7 @@ class JournalSpec extends AnyWordSpec with Matchers {
           }
           for {
             offset <- combination.foldLeftM(none[Offset]) { (_, seqNrs) => append(seqNrs) }
-            offsetNext = offset.map { _.inc[Try].get }
+            offsetNext = offset.fold(Offset.min) { _.inc[Try].get }
             result <- f(journal, offsetNext)
           } yield result
         }
@@ -117,7 +117,9 @@ class JournalSpec extends AnyWordSpec with Matchers {
           case (journal, offset) =>
             for {
               a <- journal.delete(DeleteTo.min)
-              _ = a shouldEqual offset.map { _.inc[Try].get }
+              // fork: the client reads the head first, which writes a marker, and a journal with
+              // no head gets no delete
+              _ = a shouldEqual (if (seqNrs.isEmpty) none[Offset] else offset.inc[Try].get.some)
               a <- journal.read(SeqRange.all)
               _ = a shouldEqual seqNrs.dropWhile(_ <= SeqNr.min)
               a <- journal.pointer
@@ -205,6 +207,64 @@ class JournalSpec extends AnyWordSpec with Matchers {
         } yield {
           seqNrs shouldEqual Nil
         }
+      }
+    }
+
+    s"append, purge, stale delete, read, lastSeqNr" in {
+      withJournal { journal =>
+        for {
+          _ <- journal.append(SeqNr.unsafe(1), SeqNr.unsafe(2), SeqNr.unsafe(3))
+          _ <- journal.purge
+          _ <- journal.delete(SeqNr.unsafe(1).toDeleteTo)
+          seqNrs <- journal.read(SeqRange.all)
+          _ = seqNrs shouldEqual Nil
+          // the purged id keeps its head seqNr (CORE-249)
+          pointer <- journal.pointer
+          _ = pointer shouldEqual SeqNr.unsafe(3).some
+        } yield Succeeded
+      }
+    }
+
+    s"append, purge, append the next incarnation, read, lastSeqNr" in {
+      withJournal { journal =>
+        for {
+          _ <- journal.append(SeqNr.unsafe(1), SeqNr.unsafe(2), SeqNr.unsafe(3))
+          _ <- journal.purge
+          _ <- journal.append(SeqNr.unsafe(4), SeqNr.unsafe(5), SeqNr.unsafe(6))
+          seqNrs <- journal.read(SeqRange.all)
+          _ = seqNrs shouldEqual List(SeqNr.unsafe(4), SeqNr.unsafe(5), SeqNr.unsafe(6))
+          pointer <- journal.pointer
+          _ = pointer shouldEqual SeqNr.unsafe(6).some
+        } yield Succeeded
+      }
+    }
+
+    s"append, purge, delete past the purged head, append the next incarnation, read, lastSeqNr" in {
+      withJournal { journal =>
+        for {
+          _ <- journal.append(SeqNr.unsafe(1), SeqNr.unsafe(2), SeqNr.unsafe(3))
+          _ <- journal.purge
+          // races the purge: issued by the old incarnation, it lands after the purge
+          _ <- journal.delete(SeqNr.unsafe(100).toDeleteTo)
+          _ <- journal.append(SeqNr.unsafe(4), SeqNr.unsafe(5), SeqNr.unsafe(6))
+          seqNrs <- journal.read(SeqRange.all)
+          _ = seqNrs shouldEqual List(SeqNr.unsafe(4), SeqNr.unsafe(5), SeqNr.unsafe(6))
+          pointer <- journal.pointer
+          _ = pointer shouldEqual SeqNr.unsafe(6).some
+        } yield Succeeded
+      }
+    }
+
+    s"delete beyond the last seqNr on empty journal, append, read, lastSeqNr" in {
+      withJournal { journal =>
+        for {
+          _ <- journal.delete(SeqNr.unsafe(100).toDeleteTo)
+          _ <- journal.append(SeqNr.unsafe(1))
+          seqNrs <- journal.read(SeqRange.all)
+          _ = seqNrs shouldEqual List(SeqNr.unsafe(1))
+          pointer <- journal.pointer
+          _ = pointer shouldEqual SeqNr.unsafe(1).some
+        } yield Succeeded
       }
     }
 
@@ -540,25 +600,7 @@ class JournalSpec extends AnyWordSpec with Matchers {
       } {
         s"eventual journal is $n actions behind the kafka journal, $name" should {
 
-          val produceAction = new ProduceAction[StateT] {
-
-            def apply(action: Action): StateT[PartitionOffset] = {
-              StateT { state =>
-                val offset = Offset.unsafe(state.records.size)
-                val partitionOffset = PartitionOffset(partition = partition, offset = offset)
-                val record = ActionRecord(action, partitionOffset)
-                val records = state.records.enqueue(record)
-
-                val replicatedState = for {
-                  actions <- records.dropLast(n)
-                  action <- actions.lastOption
-                } yield state.replicatedState(action)
-                val state1 =
-                  state.copy(records = records, replicatedState = replicatedState getOrElse state.replicatedState)
-                (state1, partitionOffset)
-              }
-            }
-          }
+          val produceAction = StateT.eventualActionsBehind(n)
 
           test(StateT.eventualJournal, StateT.consumeActionRecords, produceAction, headCache)
         }
@@ -835,6 +877,21 @@ object JournalSpec {
             .foldLeft(HeadInfo.empty) { (info, record) => info(record.action.header, record.offset) }
           (state, headInfo.some)
         }
+      }
+    }
+
+    def eventualActionsBehind(n: Int): ProduceAction[StateT] = { (action: Action) =>
+      StateT { state =>
+        val offset = Offset.unsafe(state.records.size)
+        val partitionOffset = PartitionOffset(partition = partition, offset = offset)
+        val record = ActionRecord(action, partitionOffset)
+        val records = state.records.enqueue(record)
+        val replicatedState = for {
+          actions <- records.dropLast(n)
+          action <- actions.lastOption
+        } yield state.replicatedState(action)
+        val state1 = state.copy(records = records, replicatedState = replicatedState getOrElse state.replicatedState)
+        (state1, partitionOffset)
       }
     }
 

@@ -35,7 +35,7 @@ class JournalCutoffIntSpec extends AsyncWordSpec with JournalSuite {
     def headCacheOf(config: pekko.persistence.KafkaJournalConfig) = {
       if (headCache) {
         val headCacheOf = HeadCacheOf[IO](HeadCacheMetrics.empty[IO].some)
-        headCacheOf(config.journal.kafka.consumer, eventualJournal)
+        headCacheOf(config.journal.kafka.consumer, eventualJournal, config.journal.headCache.config)
       } else {
         Resource.pure[IO, HeadCache[IO]](HeadCache.empty[IO])
       }

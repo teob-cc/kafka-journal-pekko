@@ -34,7 +34,7 @@ class JournalPerfSpec extends AsyncWordSpec with JournalSuite {
       for {
         config <- config.liftTo[IO].toResource
         consumer = Journals.Consumer.make[IO](config.journal.kafka.consumer, config.journal.pollTimeout)
-        headCache <- headCacheOf(config.journal.kafka.consumer, eventualJournal)
+        headCache <- headCacheOf(config.journal.kafka.consumer, eventualJournal, config.journal.headCache.config)
       } yield {
         Journals(
           producer = producer,

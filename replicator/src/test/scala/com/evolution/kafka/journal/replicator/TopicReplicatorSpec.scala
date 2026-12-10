@@ -1222,6 +1222,9 @@ object TopicReplicatorSpec {
         )
       }
     }
+
+    def flows(partitions: Int, keys: Int): StateT[Unit] =
+      ().pure[StateT]
   }
 
   val topicReplicator: StateT[Unit] = {

@@ -41,7 +41,7 @@ abstract class JournalIntSpec[A] extends AsyncWordSpec with JournalSuite {
 
       def headCacheOf(config: KafkaJournalConfig) = if (headCache) {
         val headCacheOf = HeadCacheOf[IO](HeadCacheMetrics.empty[IO].some)
-        headCacheOf(config.journal.kafka.consumer, eventualJournal)
+        headCacheOf(config.journal.kafka.consumer, eventualJournal, config.journal.headCache.config)
       } else {
         Resource.pure[IO, HeadCache[IO]](HeadCache.empty[IO])
       }
@@ -93,6 +93,7 @@ abstract class JournalIntSpec[A] extends AsyncWordSpec with JournalSuite {
             _ = pointer shouldEqual None
             events <- journal.read
             _ = events shouldEqual List.empty
+            // a delete on a journal with no head produces nothing (fork: the client clamps)
             pointer <- journal.delete(DeleteTo.max)
             _ = pointer shouldEqual None
             anEvent = event(seqNr)
