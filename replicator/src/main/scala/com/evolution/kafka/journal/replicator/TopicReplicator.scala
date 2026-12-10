@@ -191,10 +191,10 @@ private[journal] object TopicReplicator {
                                       records.filter { _.offset > offset }.toNel
                                     }
                                     .foldMapM { records =>
-                                      records
-                                        .groupBy { _.key.map { _.value } }
-                                        .parFoldMap1 {
-                                          case (key, records) =>
+                                      // a failing key does not cancel the other keys of the batch
+                                      ParSettled
+                                        .parFoldMap1(records.groupBy { _.key.map { _.value } }) {
+                                          (key, records) =>
                                             key.foldMapM { key =>
                                               for {
                                                 keyFlow <- cache.getOrUpdate(key) {
