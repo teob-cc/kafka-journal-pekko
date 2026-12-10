@@ -202,7 +202,11 @@ object ConsumeTopicTest {
         }
         val topicFlow: TopicFlow[StateT] = new TopicFlow[StateT] {
 
-          def assign(partitions: Nes[Partition], logStart: Map[Partition, Offset]): StateT[Unit] = {
+          def assign(
+            partitions: Nes[Partition],
+            logStart: Map[Partition, Offset],
+            committed: Map[Partition, Offset],
+          ): StateT[Unit] = {
             StateT.unit {
               _ + Action.FlowAssignPartitions(partitions)
             }
@@ -294,6 +298,8 @@ object ConsumeTopicTest {
 
         Stream.whileSome(stateT)
       }
+
+      def position(partition: Partition): StateT[Offset] = StateT.pure { state => (state, Offset.min) }
 
       val commit: TopicCommit[StateT] = {
         new TopicCommit[StateT] {

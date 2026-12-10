@@ -30,6 +30,12 @@ trait KafkaConsumer[F[_], K, V] {
   def partitions(topic: Topic): F[Set[Partition]]
 
   def assignment: F[Set[TopicPartition]]
+
+  /**
+   * The offset of the next record a poll returns: past the records polled so far, and past the
+   * transaction markers and aborted records a `read_committed` consumer skips after them.
+   */
+  def position(partition: TopicPartition): F[Offset]
 }
 
 object KafkaConsumer {
@@ -108,6 +114,10 @@ object KafkaConsumer {
       def assignment: F[Set[TopicPartition]] = {
         consumer.assignment
       }
+
+      def position(partition: TopicPartition): F[Offset] = {
+        consumer.position(partition)
+      }
     }
   }
 
@@ -141,6 +151,8 @@ object KafkaConsumer {
       def partitions(topic: Topic): G[Set[Partition]] = fg(self.partitions(topic))
 
       def assignment: G[Set[TopicPartition]] = fg(self.assignment)
+
+      def position(partition: TopicPartition): G[Offset] = fg(self.position(partition))
     }
 
     def mapMethod(f: Named[F]): KafkaConsumer[F, K, V] = new MapMethod with KafkaConsumer[F, K, V] {
@@ -165,6 +177,8 @@ object KafkaConsumer {
       def partitions(topic: Topic): F[Set[Partition]] = f(self.partitions(topic), "partitions")
 
       def assignment: F[Set[TopicPartition]] = f(self.assignment, "assignment")
+
+      def position(partition: TopicPartition): F[Offset] = f(self.position(partition), "position")
     }
 
     def shiftPoll(
@@ -198,6 +212,8 @@ object KafkaConsumer {
         def partitions(topic: Topic): F[Set[Partition]] = self.partitions(topic)
 
         def assignment: F[Set[TopicPartition]] = self.assignment
+
+        def position(partition: TopicPartition): F[Offset] = self.position(partition)
       }
     }
   }

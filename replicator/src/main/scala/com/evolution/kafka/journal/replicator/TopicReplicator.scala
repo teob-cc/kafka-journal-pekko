@@ -32,6 +32,16 @@ import scala.util.Try
  */
 private[journal] object TopicReplicator {
 
+  /**
+   * How many records left the log before they were replicated: the offsets below `logStart` above
+   * both the `replicated` offset and the `committed` one, the consumer's position past the
+   * transaction markers and aborted records after the replicated records (CORE-877).
+   */
+  def lost(replicated: Option[Offset], committed: Option[Offset], logStart: Offset): Long = {
+    val next = replicated.fold { Offset.min.some } { _.inc[Try].toOption }
+    (next.toList ++ committed.toList).maxOption.fold(0L) { next => (logStart.value - next.value) max 0L }
+  }
+
   def make[F[_]: Concurrent: Sleep: ToTry: LogOf: Fail: MeasureDuration: JsonCodec](
     topic: Topic,
     journal: ReplicatedJournal[F],
@@ -124,18 +134,25 @@ private[journal] object TopicReplicator {
 
               new TopicFlow[F] {
 
-                def assign(partitions: Nes[Partition], logStart: Map[Partition, Offset]): F[Unit] = {
+                def assign(
+                  partitions: Nes[Partition],
+                  logStart: Map[Partition, Offset],
+                  committed: Map[Partition, Offset],
+                ): F[Unit] = {
 
                   /*
                    * Records between the replicated offset and the start of the log left it before
                    * they were replicated: a stall longer than the topic's retention. The consumer
                    * resets to the earliest offset and goes on, so the gap is counted and reported here.
+                   *
+                   * The committed offset counts too: it is the consumer's position past the replicated
+                   * records and the transaction markers and aborted records after them, offsets that
+                   * hold nothing to replicate (CORE-877).
                    */
                   def gap(partition: Partition, logStart: Offset) = {
                     for {
                       offset <- journal(partition).use { _.offsets.get }
-                      next = offset.fold { Offset.min.some } { _.inc[Try].toOption }
-                      records = next.fold(0L) { next => logStart.value - next.value }
+                      records = TopicReplicator.lost(offset, committed.get(partition), logStart)
                       _ <- {
                         if (records > 0) {
                           val replicated = offset.fold("none") { _.show }

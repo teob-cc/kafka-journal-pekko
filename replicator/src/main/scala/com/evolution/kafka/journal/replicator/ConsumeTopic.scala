@@ -69,9 +69,20 @@ private[journal] object ConsumeTopic {
                 .lift
                 .map { _ => Map.empty[Partition, Offset] }
             }
+          val committed = RebalanceCallback
+            .api[F]
+            .committed(partitions)
+            .map { offsets => offsets.map { case (partition, offset) => (partition.partition, offset.offset) } }
+            .handleErrorWith { e =>
+              log
+                .warn(s"cannot read the committed offsets of ${ partitions1.mkString_(",") }: $e")
+                .lift
+                .map { _ => Map.empty[Partition, Offset] }
+            }
           for {
             logStart <- logStart
-            _ <- topicFlow.assign(partitions1, logStart).lift
+            committed <- committed
+            _ <- topicFlow.assign(partitions1, logStart, committed).lift
             _ <- topicCommit.onPartitionsAssigned(partitions1)
           } yield {}
         }
@@ -86,6 +97,25 @@ private[journal] object ConsumeTopic {
           topicFlow.lose(partitions1).lift >> topicCommit.onPartitionsLost(partitions1)
         }
       }
+    }
+
+    /*
+     * The consumer's position after a poll is past the records replicated, and past the transaction
+     * markers and aborted records that follow them, which a `read_committed` consumer never returns.
+     * Committing it, not the offset after the last record, records that progress, so that a log
+     * start moved past a marker is not taken for records lost (CORE-877).
+     */
+    def positions(consumer: TopicConsumer[F], offsets: Map[Partition, Offset]): F[Map[Partition, Offset]] = {
+      offsets
+        .toList
+        .traverse {
+          case (partition, offset) =>
+            consumer
+              .position(partition)
+              .map { position => (partition, position max offset) }
+              .handleError { _ => (partition, offset) }
+        }
+        .map { _.toMap }
     }
 
     retry {
@@ -104,6 +134,7 @@ private[journal] object ConsumeTopic {
                     .foldMapM { records =>
                       for {
                         offsets <- topicFlow(records)
+                        offsets <- positions(consumer, offsets)
                         _ <- offsets
                           .toNem
                           .traverse { offsets =>

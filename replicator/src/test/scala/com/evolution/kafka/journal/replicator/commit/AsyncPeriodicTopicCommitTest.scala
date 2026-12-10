@@ -191,5 +191,7 @@ private object AsyncPeriodicTopicCommitTest {
     override def partitions(topic: Topic): SyncIO[Set[Partition]] = doNotCallF
 
     override def assignment: SyncIO[Set[TopicPartition]] = doNotCallF
+
+    override def position(partition: TopicPartition): SyncIO[Offset] = doNotCallF
   }
 }
