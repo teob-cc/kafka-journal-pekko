@@ -18,8 +18,7 @@ name: Release
 # With dry_run it builds, signs and stages (with `central: false`: stages into target/repository unsigned), and lists
 # what would be published.
 #
-# Runs on teob-cc's own runners for public repositories ([self-hosted, teob-cc-public], see e2e.yml), never on
-# GitHub-hosted ones.
+# Runs on a GitHub-hosted standard runner, free for a public repository (see e2e.yml).
 #
 # Secrets: SONATYPE_USER, SONATYPE_PASSWORD, GPG_SECRET, GPG_PASS (organisation-wide, shared with the cats-effect and
 # blaze forks; unused with `central: false`); LAMBDA_HOUSE_MIRROR_APP_KEY and the variable
@@ -52,7 +51,7 @@ env:
 
 jobs:
   release:
-    runs-on: [self-hosted, teob-cc-public]
+    runs-on: ubuntu-latest
     timeout-minutes: 90
 
     permissions:

@@ -13,8 +13,8 @@ on:
 
 jobs:
   upstream-canary:
-    # teob-cc's own runners for public repositories, never GitHub-hosted ones (see e2e.yml)
-    runs-on: [self-hosted, teob-cc-public]
+    # a GitHub-hosted standard runner, free for a public repository (see e2e.yml)
+    runs-on: ubuntu-latest
 
     timeout-minutes: 90
 

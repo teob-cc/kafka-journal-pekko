@@ -25,7 +25,7 @@ Publishing — **releases only, on purpose**:
 - A master push (and every PR) runs `e2e.yml` (the full IntegrationSuite against Kafka + Scylla). Nothing is published from it: the snapshot publish was dropped in #1 (Central rejects SNAPSHOTs for cc.teob and nothing consumed them).
 - `release.yml` is dispatched by hand with a `version`. It refuses a commit whose e2e did not pass and a version already tagged, then releases to Maven Central, publishes to the platform Nexus, hands the commit to the lambda-house mirror and tags `v<version>`. `dry_run` builds, signs and stages only.
 - teob and every other service depend on releases only, never on snapshots.
-- The repository is public; every workflow runs on `[self-hosted, teob-cc-public]`, teob-cc's runner pool for public repositories (runner group `public`, on the prod cluster since the test cluster went, INFRA-268: no cluster secrets, internet-only egress, fork PRs wait for approval). Never on GitHub-hosted runners.
+- The repository is public; every workflow runs on GitHub-hosted standard runners (`ubuntu-latest`), which are free for public repositories. Larger runners are billed: do not use them. No workflow needs the platform clusters: the Nexus gets a release through the lambda-house mirror.
 
 ## Documents in this repo
 
